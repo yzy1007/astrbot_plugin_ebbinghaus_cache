@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 import re
 from typing import Any
+import zoneinfo
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -98,6 +99,18 @@ def is_clean_user_turn_start(msg: Any) -> bool:
     return not any(t.lstrip().startswith(_TOOL_IMAGE_PREFIX) for t in texts if t)
 
 
+def resolve_now(timezone_name: str | None = None) -> datetime:
+    """按 AstrBot 配置的时区返回本地 naive datetime，避免 Docker UTC 时区错位。"""
+    if isinstance(timezone_name, str) and timezone_name.strip():
+        try:
+            return datetime.now(zoneinfo.ZoneInfo(timezone_name.strip())).replace(
+                tzinfo=None
+            )
+        except Exception:
+            pass
+    return datetime.now().astimezone().replace(tzinfo=None)
+
+
 def logical_date(dt: datetime, cutoff_hour: int) -> date:
     """按切日时刻（如凌晨 4 点）把时间映射到逻辑自然日。"""
     clamped_hour = max(0, min(23, int(cutoff_hour)))
@@ -111,10 +124,10 @@ def trim_contexts_by_ebbinghaus_days(
     min_keep_turns: int = DEFAULT_MIN_KEEP_TURNS,
     now: datetime | None = None,
 ) -> tuple[int, int]:
-    """按艾宾浩斯自然天窗口批量裁剪过期历史。
+    """按艾宾浩斯自然天窗口批量裁剪过期历史（自动保留开头 system 消息）。
 
     仅当历史中存在早于保留窗口的最老逻辑日消息时，才在切分点一次性裁剪前面
-    所有过期消息；同一逻辑日内的后续请求不会触发任何修改，从而维持前缀缓存。
+    所有过期对话消息；同一逻辑日内的后续请求不会触发任何修改，从而维持前缀缓存。
 
     Returns:
         (丢弃的消息条数, 剩余消息条数)
@@ -122,15 +135,25 @@ def trim_contexts_by_ebbinghaus_days(
     if not isinstance(contexts, list) or not contexts or int(keep_days) < 1:
         return 0, 0
 
+    first_non_system = 0
+    for msg in contexts:
+        if isinstance(msg, dict) and msg.get("role") == "system":
+            first_non_system += 1
+        else:
+            break
+    if first_non_system >= len(contexts):
+        return 0, 0
+
     cutoff_hour = max(0, min(23, int(day_cutoff_hour)))
-    now_dt = now if now is not None else datetime.now()
+    now_dt = now if now is not None else resolve_now()
     cutoff_logical = logical_date(now_dt, cutoff_hour) - timedelta(
         days=int(keep_days) - 1
     )
 
     clean_starts: list[int] = []
     timestamped_clean: list[tuple[int, date]] = []
-    for idx, msg in enumerate(contexts):
+    for idx in range(first_non_system, len(contexts)):
+        msg = contexts[idx]
         if not is_clean_user_turn_start(msg):
             continue
         clean_starts.append(idx)
@@ -150,22 +173,23 @@ def trim_contexts_by_ebbinghaus_days(
     )
 
     min_keep_msgs = max(0, int(min_keep_turns)) * 2
+    non_system_len = len(contexts) - first_non_system
     if min_keep_msgs > 0 and len(contexts) - cut_idx < min_keep_msgs:
-        if len(contexts) <= min_keep_msgs:
-            cut_idx = 0
+        if non_system_len <= min_keep_msgs:
+            cut_idx = first_non_system
         else:
-            fallback_idx = 0
+            fallback_idx = first_non_system
             for idx in reversed(clean_starts):
                 if idx < cut_idx and len(contexts) - idx >= min_keep_msgs:
                     fallback_idx = idx
                     break
             cut_idx = fallback_idx
 
-    if cut_idx <= 0 or cut_idx >= len(contexts):
+    if cut_idx <= first_non_system or cut_idx >= len(contexts):
         return 0, 0
 
-    del contexts[:cut_idx]
-    return cut_idx, len(contexts)
+    del contexts[first_non_system:cut_idx]
+    return cut_idx - first_non_system, len(contexts)
 
 
 def _has_base64_image(part: Any) -> bool:
@@ -177,31 +201,42 @@ def _has_base64_image(part: Any) -> bool:
     return isinstance(url, str) and url.startswith("data:image/")
 
 
-def _extract_tool_path(msg: dict) -> str:
-    """从消息文本里提取图片工具落盘路径。"""
-    for text in _extract_text_parts(msg):
-        match = _PATH_RE.search(text)
-        if match:
-            return match.group(1)
-    return ""
-
-
 def _strip_base64_from_message(msg: dict, placeholder_mode: str = "path") -> int:
-    """把单条消息里的 base64 图片替换为文字占位，返回省下的字符数。"""
+    """把单条消息里的 base64 图片替换为文字占位，按顺序配对各自路径，返回省下的字符数。"""
     content = msg.get("content")
     if not isinstance(content, list):
         return 0
 
-    path = _extract_tool_path(msg) if placeholder_mode == "path" else ""
-    label = f"[图片已存档: {path}]" if path else PLACEHOLDER_TEXT
-
+    last_path = ""
     saved_chars = 0
     for part in content:
+        part_type = _get_part(part, "type")
+        if part_type == "text":
+            text = _get_part(part, "text", "")
+            if isinstance(text, str) and text:
+                match = _PATH_RE.search(text)
+                if match:
+                    last_path = match.group(1)
+            continue
+
         if not _has_base64_image(part):
             continue
+
         url_obj = _get_part(part, "image_url")
         url = _get_part(url_obj, "url", "")
         saved_chars += len(url) if isinstance(url, str) else 0
+
+        if placeholder_mode == "path":
+            url_id = _get_part(url_obj, "id")
+            img_path = (
+                url_id.strip()
+                if isinstance(url_id, str) and url_id.strip()
+                else last_path
+            )
+            label = f"[图片已存档: {img_path}]" if img_path else PLACEHOLDER_TEXT
+        else:
+            label = PLACEHOLDER_TEXT
+
         if isinstance(part, dict):
             part["type"] = "text"
             part["text"] = label
@@ -305,40 +340,58 @@ class EbbinghausCachePlugin(Star):
         self.context = context
         self.config = config if isinstance(config, dict) else {}
 
-        self.enable_day_trim = _read_bool(
-            self.config, "enable_day_trim", DEFAULT_ENABLE_DAY_TRIM
-        )
-        self.keep_days = _read_int(
-            self.config, "keep_days", DEFAULT_KEEP_DAYS, minimum=1, maximum=30
-        )
-        self.day_cutoff_hour = _read_int(
-            self.config, "day_cutoff_hour", DEFAULT_DAY_CUTOFF_HOUR, minimum=0, maximum=23
-        )
-        self.min_keep_turns = _read_int(
-            self.config, "min_keep_turns", DEFAULT_MIN_KEEP_TURNS, minimum=0, maximum=500
-        )
-
-        self.enable_image_trim = _read_bool(
-            self.config, "enable_image_trim", DEFAULT_ENABLE_IMAGE_TRIM
-        )
-        self.keep_recent_images = _read_int(
-            self.config, "keep_recent_images", DEFAULT_KEEP_RECENT_IMAGES, minimum=0, maximum=20
-        )
-        self.image_placeholder_mode = _read_choice(
-            self.config, "image_placeholder_mode", DEFAULT_PLACEHOLDER_MODE, ("path", "fixed")
-        )
-
+        settings = self._read_settings()
         logger.info(
             "[EbbinghausCache] loaded: day_trim=%s keep_days=%d cutoff_hour=%d "
             "min_keep_turns=%d image_trim=%s keep_recent_images=%d placeholder_mode=%s",
-            self.enable_day_trim,
-            self.keep_days,
-            self.day_cutoff_hour,
-            self.min_keep_turns,
-            self.enable_image_trim,
-            self.keep_recent_images,
-            self.image_placeholder_mode,
+            settings["enable_day_trim"],
+            settings["keep_days"],
+            settings["day_cutoff_hour"],
+            settings["min_keep_turns"],
+            settings["enable_image_trim"],
+            settings["keep_recent_images"],
+            settings["image_placeholder_mode"],
         )
+
+    def _read_settings(self) -> dict[str, Any]:
+        """实时读取并校验插件配置，支持 WebUI 修改后立即生效。"""
+        cfg = self.config if isinstance(self.config, dict) else {}
+        return {
+            "enable_day_trim": _read_bool(cfg, "enable_day_trim", DEFAULT_ENABLE_DAY_TRIM),
+            "keep_days": _read_int(cfg, "keep_days", DEFAULT_KEEP_DAYS, minimum=1, maximum=30),
+            "day_cutoff_hour": _read_int(
+                cfg, "day_cutoff_hour", DEFAULT_DAY_CUTOFF_HOUR, minimum=0, maximum=23
+            ),
+            "min_keep_turns": _read_int(
+                cfg, "min_keep_turns", DEFAULT_MIN_KEEP_TURNS, minimum=0, maximum=500
+            ),
+            "enable_image_trim": _read_bool(
+                cfg, "enable_image_trim", DEFAULT_ENABLE_IMAGE_TRIM
+            ),
+            "keep_recent_images": _read_int(
+                cfg, "keep_recent_images", DEFAULT_KEEP_RECENT_IMAGES, minimum=0, maximum=20
+            ),
+            "image_placeholder_mode": _read_choice(
+                cfg, "image_placeholder_mode", DEFAULT_PLACEHOLDER_MODE, ("path", "fixed")
+            ),
+        }
+
+    def _resolve_astrbot_timezone(self, event: AstrMessageEvent) -> str | None:
+        """从 AstrBot 主配置读取时区设置（兼容全局配置与按会话配置）。"""
+        get_config = getattr(self.context, "get_config", None)
+        if not callable(get_config):
+            return None
+        umo = getattr(event, "unified_msg_origin", None)
+        for arg in ((umo,) if umo else ()) + ((),):
+            try:
+                cfg = get_config(*arg) if arg else get_config()
+            except Exception:
+                continue
+            if isinstance(cfg, dict):
+                tz = cfg.get("timezone")
+                if isinstance(tz, str) and tz.strip():
+                    return tz.strip()
+        return None
 
     @filter.on_llm_request(priority=100)
     async def on_llm_request(
@@ -350,12 +403,16 @@ class EbbinghausCachePlugin(Star):
             if not isinstance(contexts, list) or not contexts:
                 return
 
-            if self.enable_day_trim:
+            settings = self._read_settings()
+
+            if settings["enable_day_trim"]:
+                tz_name = self._resolve_astrbot_timezone(event)
                 dropped, remaining = trim_contexts_by_ebbinghaus_days(
                     contexts,
-                    keep_days=self.keep_days,
-                    day_cutoff_hour=self.day_cutoff_hour,
-                    min_keep_turns=self.min_keep_turns,
+                    keep_days=settings["keep_days"],
+                    day_cutoff_hour=settings["day_cutoff_hour"],
+                    min_keep_turns=settings["min_keep_turns"],
+                    now=resolve_now(tz_name),
                 )
                 if dropped > 0:
                     logger.info(
@@ -363,15 +420,15 @@ class EbbinghausCachePlugin(Star):
                         "(keep_days=%d, cutoff_hour=%d)",
                         dropped,
                         remaining,
-                        self.keep_days,
-                        self.day_cutoff_hour,
+                        settings["keep_days"],
+                        settings["day_cutoff_hour"],
                     )
 
-            if self.enable_image_trim:
+            if settings["enable_image_trim"]:
                 trimmed, saved_chars = trim_base64_images(
                     contexts,
-                    keep_recent=self.keep_recent_images,
-                    placeholder_mode=self.image_placeholder_mode,
+                    keep_recent=settings["keep_recent_images"],
+                    placeholder_mode=settings["image_placeholder_mode"],
                 )
                 if trimmed > 0:
                     est_tokens = saved_chars // 3

@@ -51,11 +51,11 @@ def _tool_turn(user_text: str, dt_str: str, img_path: str, b64: str) -> list[dic
 
 
 class DummyPart:
-    def __init__(self, part_type: str, text: str = "", url: str = "") -> None:
+    def __init__(self, part_type: str, text: str = "", url: str = "", url_id: str = "") -> None:
         self.type = part_type
         self.text = text
         if url:
-            self.image_url = type("ImgUrl", (), {"url": url})()
+            self.image_url = type("ImgUrl", (), {"url": url, "id": url_id})()
 
 
 class TestEbbinghausCache(unittest.TestCase):
@@ -214,6 +214,74 @@ class TestEbbinghausCache(unittest.TestCase):
         self.assertEqual(plugin_mod._read_int(cfg, "min_keep_turns", 40, minimum=0, maximum=500), 0)
         self.assertEqual(plugin_mod._read_int(cfg, "keep_recent_images", 1, minimum=0, maximum=20), 2)
         self.assertEqual(plugin_mod._read_choice(cfg, "image_placeholder_mode", "path", ("path", "fixed")), "path")
+
+    def test_9_leading_system_messages_are_preserved(self) -> None:
+        ctx = [
+            {"role": "system", "content": "shared-system-prefix"},
+            _user_msg("nov28", "2026-11-28 10:00"),
+            _asst_msg("r1"),
+            _user_msg("nov29", "2026-11-29 10:00"),
+            _asst_msg("r2"),
+            _user_msg("nov30", "2026-11-30 10:00"),
+            _asst_msg("r3"),
+            _user_msg("dec01", "2026-12-01 09:00"),
+            _asst_msg("r4"),
+        ]
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0, now=datetime(2026, 12, 1, 9, 5)
+        )
+        self.assertEqual(dropped, 2)
+        self.assertEqual(rem, 7)
+        self.assertEqual(ctx[0], {"role": "system", "content": "shared-system-prefix"})
+        self.assertEqual(ctx[1]["content"][0]["text"], "nov29")
+
+    def test_10_multi_image_message_pairs_distinct_paths(self) -> None:
+        ctx = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "[Image from tool 'draw', path='/img/a.png']"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 200}},
+                    {"type": "text", "text": "[Image from tool 'draw', path='/img/b.png']"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "B" * 200}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "C" * 200, "id": "/img/c.png"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "[Image from tool 'draw', path='/img/latest.png']"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "D" * 200}},
+                ],
+            },
+        ]
+        trimmed, saved = plugin_mod.trim_base64_images(ctx, keep_recent=1, placeholder_mode="path")
+        self.assertEqual(trimmed, 1)
+        self.assertGreater(saved, 500)
+        self.assertEqual(ctx[0]["content"][1]["text"], "[图片已存档: /img/a.png]")
+        self.assertEqual(ctx[0]["content"][3]["text"], "[图片已存档: /img/b.png]")
+        self.assertEqual(ctx[0]["content"][4]["text"], "[图片已存档: /img/c.png]")
+        self.assertEqual(ctx[1]["content"][1]["type"], "image_url")
+
+    def test_11_resolve_now_handles_valid_and_invalid_timezones(self) -> None:
+        dt_sh = plugin_mod.resolve_now("Asia/Shanghai")
+        dt_utc = plugin_mod.resolve_now("UTC")
+        dt_bad = plugin_mod.resolve_now("Invalid/Zone")
+        self.assertIsNone(dt_sh.tzinfo)
+        self.assertIsNone(dt_utc.tzinfo)
+        self.assertIsNone(dt_bad.tzinfo)
+        diff_hours = round((dt_sh - dt_utc).total_seconds() / 3600)
+        self.assertEqual(diff_hours, 8)
+
+    def test_12_live_config_update_without_restart(self) -> None:
+        cfg = {"keep_days": 3, "day_cutoff_hour": 4}
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config=cfg)
+        self.assertEqual(plugin._read_settings()["keep_days"], 3)
+        cfg["keep_days"] = 5
+        cfg["day_cutoff_hour"] = 6
+        updated = plugin._read_settings()
+        self.assertEqual(updated["keep_days"], 5)
+        self.assertEqual(updated["day_cutoff_hour"], 6)
 
 
 if __name__ == "__main__":
