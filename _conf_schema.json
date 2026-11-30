@@ -1,0 +1,49 @@
+{
+  "enable_day_trim": {
+    "description": "启用艾宾浩斯按天遗忘",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后按自然天批量淡忘过期对话，保持全天前缀缓存（KV Prefix Cache）稳定。"
+  },
+  "keep_days": {
+    "description": "短期清晰记忆保留天数",
+    "type": "int",
+    "default": 3,
+    "hint": "按自然天计（含当天）。默认 3 天对应艾宾浩斯遗忘曲线拐点，实际保留约 2~3 天完整对话。"
+  },
+  "day_cutoff_hour": {
+    "description": "每日切日时刻（0~23 点）",
+    "type": "int",
+    "default": 4,
+    "hint": "默认凌晨 4 点切日，模拟睡眠巩固记忆；熬夜聊天不会在零点突然打断缓存。"
+  },
+  "min_keep_turns": {
+    "description": "最低保底保留轮数",
+    "type": "int",
+    "default": 40,
+    "hint": "防止连续几天没聊天时上下文变成空白；设为 0 则不保底。"
+  },
+  "enable_image_trim": {
+    "description": "启用历史图片 base64 瘦身",
+    "type": "bool",
+    "default": true,
+    "hint": "把历史消息中除最近几张外的 base64 原图降级为简短文字说明，大幅降低输入 token 与请求体积。"
+  },
+  "keep_recent_images": {
+    "description": "保留最近几张历史图片原图",
+    "type": "int",
+    "default": 1,
+    "hint": "设为 1 保留最近 1 张原图；设为 0 则所有历史图片都在下一轮降级为文字。"
+  },
+  "image_placeholder_mode": {
+    "description": "旧图降级文案格式",
+    "type": "string",
+    "default": "path",
+    "options": ["path", "fixed"],
+    "labels": [
+      "保留文件路径 ([图片已存档: 路径])",
+      "固定占位 ([图片])"
+    ],
+    "hint": "推荐保持 path，原图仍可通过路径供改图/识图工具引用，且已落库后不会破坏缓存。"
+  }
+}

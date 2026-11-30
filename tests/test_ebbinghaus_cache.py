@@ -1,0 +1,220 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for astrbot_plugin_ebbinghaus_cache."""
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+import sys
+import unittest
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+if str(PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_DIR))
+
+import main as plugin_mod  # noqa: E402
+
+
+def _user_msg(text: str, dt_str: str | None = None) -> dict:
+    parts = [{"type": "text", "text": text}]
+    if dt_str:
+        parts.append(
+            {
+                "type": "text",
+                "text": f"<system_reminder>Current datetime: {dt_str} (CST), Weekday: Monday</system_reminder>",
+            }
+        )
+    return {"role": "user", "content": parts}
+
+
+def _asst_msg(text: str) -> dict:
+    return {"role": "assistant", "content": [{"type": "text", "text": text}]}
+
+
+def _tool_turn(user_text: str, dt_str: str, img_path: str, b64: str) -> list[dict]:
+    return [
+        _user_msg(user_text, dt_str),
+        {
+            "role": "assistant",
+            "content": [{"type": "think", "think": "call tool"}],
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "img_tool", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f"[Image from tool 'img_tool', path='{img_path}']"},
+                {"type": "image_url", "image_url": {"url": b64}},
+            ],
+        },
+        _asst_msg("done"),
+    ]
+
+
+class DummyPart:
+    def __init__(self, part_type: str, text: str = "", url: str = "") -> None:
+        self.type = part_type
+        self.text = text
+        if url:
+            self.image_url = type("ImgUrl", (), {"url": url})()
+
+
+class TestEbbinghausCache(unittest.TestCase):
+    def test_1_same_day_repeated_calls_are_noop(self) -> None:
+        ctx = [
+            _user_msg("day1-a", "2026-11-28 10:00"),
+            _asst_msg("r1"),
+            _user_msg("day2-a", "2026-11-29 12:00"),
+            _asst_msg("r2"),
+            _user_msg("day3-a", "2026-11-30 15:00"),
+            _asst_msg("r3"),
+        ]
+        snapshot = [m.copy() for m in ctx]
+        now = datetime(2026, 11, 30, 22, 0)
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0, now=now
+        )
+        self.assertEqual((dropped, rem), (0, 0))
+        self.assertEqual(ctx, snapshot)
+
+        # Second call later same day
+        dropped2, rem2 = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0, now=datetime(2026, 11, 30, 23, 55)
+        )
+        self.assertEqual((dropped2, rem2), (0, 0))
+
+    def test_2_late_night_before_cutoff_keeps_previous_logical_day(self) -> None:
+        ctx = [
+            _user_msg("nov28", "2026-11-28 11:00"),
+            _asst_msg("r1"),
+            _user_msg("nov29", "2026-11-29 12:00"),
+            _asst_msg("r2"),
+            _user_msg("nov30", "2026-11-30 23:30"),
+            _asst_msg("r3"),
+            _user_msg("dec01-late", "2026-12-01 02:30"),
+            _asst_msg("r4"),
+        ]
+        # At 2026-12-01 02:30 with cutoff=4, logical date is still 2026-11-30 -> Nov 28 is still kept!
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0, now=datetime(2026, 12, 1, 2, 30)
+        )
+        self.assertEqual((dropped, rem), (0, 0))
+        self.assertEqual(len(ctx), 8)
+
+    def test_3_and_4_morning_after_cutoff_drops_cleanly_and_stays_stable(self) -> None:
+        # Start with a tool turn on Nov 28 so we also verify tool-image user msgs & tool calls aren't split badly
+        ctx = []
+        ctx.extend(_tool_turn("nov28-tool", "2026-11-28 09:00", "/tmp/a.png", "data:image/png;base64,AAA"))
+        ctx.extend([_user_msg("nov28-b", "2026-11-28 20:00"), _asst_msg("r2")])
+        # Also test a leading tool-image right before Nov 29 clean user turn
+        ctx.extend(_tool_turn("nov28-late-tool", "2026-11-29 01:30", "/tmp/b.png", "data:image/png;base64,BBB"))
+        ctx.extend([
+            _user_msg("nov29-day", "2026-11-29 10:00"),
+            _asst_msg("r3"),
+            _user_msg("nov30-day", "2026-11-30 14:00"),
+            _asst_msg("r4"),
+            _user_msg("dec01-morning", "2026-12-01 08:00"),
+            _asst_msg("r5"),
+        ])
+
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0, now=datetime(2026, 12, 1, 8, 5)
+        )
+        # Note: 2026-11-29 01:30 has logical date 2026-11-28 (< 2026-11-29), so all 3 Nov28 logical turns drop!
+        self.assertGreater(dropped, 0)
+        self.assertEqual(rem, 6)
+        self.assertTrue(plugin_mod.is_clean_user_turn_start(ctx[0]))
+        self.assertEqual(ctx[0]["content"][0]["text"], "nov29-day")
+
+        # Subsequent call on Dec 1 at 21:00 must be a no-op
+        dropped2, rem2 = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0, now=datetime(2026, 12, 1, 21, 0)
+        )
+        self.assertEqual((dropped2, rem2), (0, 0))
+
+    def test_5_long_absence_respects_min_keep_turns(self) -> None:
+        ctx = []
+        for i in range(10):
+            ctx.append(_user_msg(f"old-{i}", f"2026-11-10 10:0{i}"))
+            ctx.append(_asst_msg(f"ans-{i}"))
+
+        # 10 days later with min_keep_turns=4 (8 msgs)
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=4, now=datetime(2026, 11, 20, 12, 0)
+        )
+        self.assertEqual(dropped, 12)
+        self.assertEqual(rem, 8)
+        self.assertEqual(ctx[0]["content"][0]["text"], "old-6")
+
+        # If total <= min_keep_turns, keep all
+        ctx_small = [_user_msg("only-1", "2026-11-10 10:00"), _asst_msg("a1")]
+        d_small, r_small = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx_small, keep_days=3, day_cutoff_hour=4, min_keep_turns=40, now=datetime(2026, 11, 20, 12, 0)
+        )
+        self.assertEqual((d_small, r_small), (0, 0))
+
+    def test_6_no_timestamps_is_safe_noop(self) -> None:
+        ctx = [_user_msg("hello"), _asst_msg("hi"), _user_msg("how are you"), _asst_msg("good")]
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=1, now=datetime(2026, 12, 1, 12, 0)
+        )
+        self.assertEqual((dropped, rem), (0, 0))
+        self.assertEqual(len(ctx), 4)
+
+    def test_7_base64_image_trimming_variants(self) -> None:
+        def make_ctx():
+            return [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "[Image from tool 'draw', path='/img/1.png']"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 500}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        DummyPart("text", "[Image from tool 'draw', path='/img/2.png']"),
+                        DummyPart("image_url", url="data:image/jpeg;base64," + "B" * 300),
+                    ],
+                },
+            ]
+
+        # keep_recent=1, path mode
+        c1 = make_ctx()
+        trimmed1, saved1 = plugin_mod.trim_base64_images(c1, keep_recent=1, placeholder_mode="path")
+        self.assertEqual(trimmed1, 1)
+        self.assertGreater(saved1, 500)
+        self.assertEqual(c1[0]["content"][1]["type"], "text")
+        self.assertEqual(c1[0]["content"][1]["text"], "[图片已存档: /img/1.png]")
+        self.assertNotIn("image_url", c1[0]["content"][1])
+        self.assertEqual(c1[1]["content"][1].type, "image_url")
+
+        # keep_recent=0, fixed mode (handles object part too)
+        c2 = make_ctx()
+        trimmed2, saved2 = plugin_mod.trim_base64_images(c2, keep_recent=0, placeholder_mode="fixed")
+        self.assertEqual(trimmed2, 2)
+        self.assertGreater(saved2, 800)
+        self.assertEqual(c2[0]["content"][1]["text"], "[图片]")
+        self.assertEqual(c2[1]["content"][1].type, "text")
+        self.assertEqual(c2[1]["content"][1].text, "[图片]")
+        self.assertFalse(hasattr(c2[1]["content"][1], "image_url"))
+
+    def test_8_config_parsing_fallbacks(self) -> None:
+        cfg = {
+            "enable_day_trim": "false",
+            "keep_days": True,       # bool rejected for int
+            "day_cutoff_hour": 99,   # clamped to 23
+            "min_keep_turns": -5,    # clamped to 0
+            "keep_recent_images": "2",
+            "image_placeholder_mode": "invalid",
+        }
+        self.assertFalse(plugin_mod._read_bool(cfg, "enable_day_trim", True))
+        self.assertEqual(plugin_mod._read_int(cfg, "keep_days", 3, minimum=1, maximum=30), 3)
+        self.assertEqual(plugin_mod._read_int(cfg, "day_cutoff_hour", 4, minimum=0, maximum=23), 23)
+        self.assertEqual(plugin_mod._read_int(cfg, "min_keep_turns", 40, minimum=0, maximum=500), 0)
+        self.assertEqual(plugin_mod._read_int(cfg, "keep_recent_images", 1, minimum=0, maximum=20), 2)
+        self.assertEqual(plugin_mod._read_choice(cfg, "image_placeholder_mode", "path", ("path", "fixed")), "path")
+
+
+if __name__ == "__main__":
+    unittest.main()
