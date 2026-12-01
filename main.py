@@ -26,7 +26,7 @@ from astrbot.api.star import Context, Star, register
 
 
 PLUGIN_NAME = "astrbot_plugin_ebbinghaus_cache"
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.2.0"
 
 DEFAULT_ENABLE_DAY_TRIM = True
 DEFAULT_KEEP_DAYS = 3
@@ -326,6 +326,58 @@ def _read_choice(config: dict, key: str, default: str, choices: tuple[str, ...])
     return default
 
 
+def audit_host_config(host_cfg: Any, *, enable_day_trim: bool = True) -> list[str]:
+    """只读检查 AstrBot 主配置，找出可能削弱前缀缓存命中率的常见设置。"""
+    if not isinstance(host_cfg, dict):
+        return []
+
+    warnings: list[str] = []
+    provider_settings = host_cfg.get("provider_settings")
+    if enable_day_trim and isinstance(provider_settings, dict):
+        if not bool(provider_settings.get("datetime_system_prompt", False)):
+            warnings.append("missing_datetime_prompt")
+
+    agent_runner = host_cfg.get("agent_runner")
+    runner_cfg = agent_runner.get("config") if isinstance(agent_runner, dict) else None
+    if isinstance(runner_cfg, dict):
+        compression = runner_cfg.get("compression")
+        if enable_day_trim and isinstance(compression, dict):
+            max_turns = compression.get("max_turns", -1)
+            trim_turns = compression.get("trim_turns", 1)
+            if (
+                isinstance(max_turns, int)
+                and not isinstance(max_turns, bool)
+                and max_turns > 0
+                and isinstance(trim_turns, int)
+                and not isinstance(trim_turns, bool)
+                and trim_turns <= 1
+            ):
+                warnings.append("sliding_window_trim_turns")
+
+        misc = runner_cfg.get("misc")
+        if isinstance(misc, dict) and misc.get("tool_schema_mode") == "skills_like":
+            warnings.append("skills_like_tool_mode")
+
+    return warnings
+
+
+_HOST_AUDIT_MESSAGES = {
+    "missing_datetime_prompt": (
+        "[EbbinghausCache] 提示：检测到未开启「注入当前时间 (datetime_system_prompt)」，"
+        "按天淡忘将自动跳过以免误删；如需启用请在 AstrBot 配置中打开它。"
+    ),
+    "sliding_window_trim_turns": (
+        "[EbbinghausCache] 提示：检测到内置 max_turns>0 且 trim_turns=1，"
+        "达到上限后每轮都会从历史开头删 1 轮导致前缀缓存失效。"
+        "建议适当放宽 max_turns（如 300）并将 trim_turns 设为批量值（如 80）。"
+    ),
+    "skills_like_tool_mode": (
+        "[EbbinghausCache] 提示：检测到工具调用模式为 skills_like（两阶段），"
+        "每次调用工具会改写前缀并触发整段历史缓存失效；在长对话下建议切为 full 模式以获得更高命中率。"
+    ),
+}
+
+
 @register(
     PLUGIN_NAME,
     "yzy1007",
@@ -352,6 +404,21 @@ class EbbinghausCachePlugin(Star):
             settings["keep_recent_images"],
             settings["image_placeholder_mode"],
         )
+        self._log_host_config_audit(enable_day_trim=settings["enable_day_trim"])
+
+    def _log_host_config_audit(self, *, enable_day_trim: bool) -> None:
+        """启动时只读体检主配置，仅打日志提示，绝不修改用户配置。"""
+        get_config = getattr(self.context, "get_config", None)
+        if not callable(get_config):
+            return
+        try:
+            host_cfg = get_config()
+        except Exception:
+            return
+        for code in audit_host_config(host_cfg, enable_day_trim=enable_day_trim):
+            msg = _HOST_AUDIT_MESSAGES.get(code)
+            if msg:
+                logger.warning(msg)
 
     def _read_settings(self) -> dict[str, Any]:
         """实时读取并校验插件配置，支持 WebUI 修改后立即生效。"""

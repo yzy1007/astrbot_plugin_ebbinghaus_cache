@@ -283,6 +283,33 @@ class TestEbbinghausCache(unittest.TestCase):
         self.assertEqual(updated["keep_days"], 5)
         self.assertEqual(updated["day_cutoff_hour"], 6)
 
+    def test_13_startup_host_config_audit_warnings(self) -> None:
+        bad_cfg = {
+            "provider_settings": {"datetime_system_prompt": False},
+            "agent_runner": {
+                "config": {
+                    "compression": {"max_turns": 200, "trim_turns": 1},
+                    "misc": {"tool_schema_mode": "skills_like"},
+                }
+            },
+        }
+        warnings = plugin_mod.audit_host_config(bad_cfg, enable_day_trim=True)
+        self.assertEqual(
+            warnings,
+            ["missing_datetime_prompt", "sliding_window_trim_turns", "skills_like_tool_mode"],
+        )
+
+        clean_cfg = {
+            "provider_settings": {"datetime_system_prompt": True},
+            "agent_runner": {
+                "config": {
+                    "compression": {"max_turns": 300, "trim_turns": 80},
+                    "misc": {"tool_schema_mode": "full"},
+                }
+            },
+        }
+        self.assertEqual(plugin_mod.audit_host_config(clean_cfg, enable_day_trim=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

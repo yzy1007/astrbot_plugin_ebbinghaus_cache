@@ -3,7 +3,7 @@ display_name: 艾宾浩斯缓存记忆
 short_desc: 艾宾浩斯按天淡忘 + 历史图片瘦身，稳住大模型前缀缓存命中率
 author: yzy1007
 license: MIT
-version: 0.1.0
+version: 0.2.0
 repo: https://github.com/yzy1007/astrbot_plugin_ebbinghaus_cache
 desc: 基于艾宾浩斯遗忘曲线的上下文裁剪与前缀缓存优化插件：按自然天（凌晨切日）批量淡忘旧对话、瘦身历史 base64 图片，大幅提升大模型 KV Prefix Cache 命中率。
 description: |
@@ -16,7 +16,8 @@ help: |
 
   推荐配合 AstrBot 主配置使用：
   1. 启用「注入当前时间」（datetime_system_prompt: true），插件据此识别每轮消息的真实日期；
-  2. 将内置「压缩前最多保留对话轮数 (max_turns)」适当放宽（如 300）、「轮次超限时一次丢弃轮数 (trim_turns)」设为批量值（如 80）作为安全兜底，避免内置每轮丢 1 轮破坏前缀缓存。
+  2. 将内置「压缩前最多保留对话轮数 (max_turns)」适当放宽（如 300）、「轮次超限时一次丢弃轮数 (trim_turns)」设为批量值（如 80）作为安全兜底；
+  3. 如对话长期较长且经常调用工具，建议将「工具调用模式 (tool_schema_mode)」设为 full，避免两阶段重算打断前缀缓存。
 category: AI 增强
 tags:
   - 性能优化
