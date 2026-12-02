@@ -3,7 +3,7 @@
     "description": "启用艾宾浩斯按天遗忘",
     "type": "bool",
     "default": true,
-    "hint": "开启后按自然天批量淡忘过期对话，保持全天前缀缓存（KV Prefix Cache）稳定。"
+    "hint": "开启后按自然天批量淡忘过期对话，保持全天前缀缓存稳定。"
   },
   "keep_days": {
     "description": "短期清晰记忆保留天数",
@@ -27,7 +27,7 @@
     "description": "启用历史图片 base64 瘦身",
     "type": "bool",
     "default": true,
-    "hint": "把历史消息中除最近几张外的 base64 原图降级为简短文字说明，大幅降低输入 token 与请求体积。"
+    "hint": "把历史消息中除最近几张外的 base64 原图降级为简短文字说明，降低输入 token 与请求体积。"
   },
   "keep_recent_images": {
     "description": "保留最近几张历史图片原图",
@@ -44,6 +44,24 @@
       "保留文件路径 ([图片已存档: 路径])",
       "固定占位 ([图片])"
     ],
-    "hint": "推荐保持 path，原图仍可通过路径供改图/识图工具引用，且已落库后不会破坏缓存。"
+    "hint": "推荐保持 path，原图仍可通过路径供改图/识图工具引用，且落库后不会破坏缓存。"
+  },
+  "enable_think_trim": {
+    "description": "启用历史思考草稿瘦身（推荐）",
+    "type": "bool",
+    "default": true,
+    "hint": "清空已结束旧轮次中的内部思考过程（think / reasoning_content），只留最终说出口的话；保留空字段兼容 DeepSeek/MiMo 等推理模型，可省约 20%~35% 历史 token 且不伤前缀缓存。"
+  },
+  "enable_tool_trim": {
+    "description": "启用历史超长工具回执精简（推荐）",
+    "type": "bool",
+    "default": true,
+    "hint": "把已结束旧轮次中超过字数上限的工具原始回执（如几千字 JSON）精简为简短摘要；JSON 回执仍保持合法 JSON 格式，可省约 20%~35% 历史 token 且不伤前缀缓存。"
+  },
+  "max_tool_result_chars": {
+    "description": "历史工具回执保留字符上限",
+    "type": "int",
+    "default": 300,
+    "hint": "仅对已结束轮次的 tool 消息生效，超出此字符数时自动精简（范围 100~4000，默认 300）。"
   }
 }

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""艾宾浩斯缓存记忆：按自然天批量淡忘 + 历史 base64 图片瘦身。
+"""艾宾浩斯缓存记忆：按自然天批量淡忘 + 历史图片/思考草稿/工具回执瘦身。
 
 设计动机：
 1. AstrBot 内置的滑动窗口（max_turns + trim_turns=1）在达到上限后，每多聊 1 轮
@@ -9,12 +9,16 @@
    睡眠周期（如凌晨 4 点）完成整理。本插件按“逻辑自然天”批量裁剪旧对话：仅在跨过
    切日时刻后的首次请求一次性淡忘最老一天，白天一整天内对话前缀保持完全不变，
    从而兼顾类人记忆体验与高缓存命中率。
-3. 同时保留最近 N 张历史图片原图，把更早的 base64 图片替换为简短文字说明，避免
-   生图/改图结果长期滞留上下文造成 token 飙升。
+3. 在不破坏前缀缓存的前提下，于新轮开始时顺手清理已结束轮次的隐形废料：
+   - 历史图片 base64 降级为简短文字占位（保留最近 N 张原图）；
+   - 已结束轮次的内部思考草稿（think / reasoning_content）置空（保留字段兼容推理模型）；
+   - 已结束轮次的超长工具回执（role='tool'）精简为简短摘要（JSON 保持合法格式）。
+   每次只清理刚落盘在对话末尾的新一轮，进入前缀后永不再改动，缓存与 token 双赢。
 """
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+import json
 import re
 from typing import Any
 import zoneinfo
@@ -26,7 +30,7 @@ from astrbot.api.star import Context, Star, register
 
 
 PLUGIN_NAME = "astrbot_plugin_ebbinghaus_cache"
-PLUGIN_VERSION = "0.2.1"
+PLUGIN_VERSION = "0.3.0"
 
 DEFAULT_ENABLE_DAY_TRIM = True
 DEFAULT_KEEP_DAYS = 3
@@ -37,6 +41,13 @@ DEFAULT_ENABLE_IMAGE_TRIM = True
 DEFAULT_KEEP_RECENT_IMAGES = 1
 DEFAULT_PLACEHOLDER_MODE = "path"
 PLACEHOLDER_TEXT = "[图片]"
+
+DEFAULT_ENABLE_THINK_TRIM = True
+DEFAULT_ENABLE_TOOL_TRIM = True
+DEFAULT_MAX_TOOL_RESULT_CHARS = 300
+
+_TOOL_TRIM_MARKER = "[历史工具回执已精简"
+_TOOL_TRIM_JSON_TAG = "ebbinghaus_cache"
 
 _DATETIME_RE = re.compile(
     r"Current datetime:\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?"
@@ -285,6 +296,141 @@ def trim_base64_images(
     return len(to_strip), total_saved
 
 
+def trim_old_thinking(contexts: list) -> tuple[int, int]:
+    """清空已结束历史轮次中的思考草稿（think / reasoning_content），保留空字段兼容推理模型。
+
+    说明：
+    - on_llm_request 仅在新一轮用户消息开始前触发，此时 contexts 中所有 assistant
+      消息均属于已完成的过去轮次。
+    - 保留 think="" 而不是删除节点，确保 DeepSeek V4 / MiMo 等要求历史消息保留
+      reasoning_content 键的模型仍收到合法的空字段，不会触发 400。
+    - 若某条 think 带加密签名（encrypted 非空，如部分 Claude/Gemini 思维签名），
+      自动跳过以免破坏签名校验。
+
+    Returns:
+        (清理的消息条数, 省下的字符数)
+    """
+    if not isinstance(contexts, list) or not contexts:
+        return 0, 0
+
+    trimmed_msgs = 0
+    saved_chars = 0
+
+    for msg in contexts:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+
+        msg_saved = 0
+
+        # 形态 A：content 列表中的 ThinkPart（AstrBot 标准结构）
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if _get_part(part, "type") != "think":
+                    continue
+                encrypted = _get_part(part, "encrypted")
+                if isinstance(encrypted, str) and encrypted.strip():
+                    continue
+                think_text = _get_part(part, "think", "")
+                if isinstance(think_text, str) and think_text:
+                    msg_saved += len(think_text)
+                    if isinstance(part, dict):
+                        part["think"] = ""
+                    else:
+                        part.think = ""
+
+        # 形态 B：顶层 reasoning_content 字符串（部分 OpenAI 兼容历史结构）
+        rc = msg.get("reasoning_content")
+        if isinstance(rc, str) and rc:
+            msg_saved += len(rc)
+            msg["reasoning_content"] = ""
+
+        if msg_saved > 0:
+            trimmed_msgs += 1
+            saved_chars += msg_saved
+
+    return trimmed_msgs, saved_chars
+
+
+def _compact_tool_text(text: str, max_chars: int) -> tuple[str, int]:
+    """精简单段超长工具回执；若原文是合法 JSON，保持输出仍为合法紧凑 JSON。"""
+    if not isinstance(text, str) or len(text) <= max_chars:
+        return text, 0
+    if _TOOL_TRIM_MARKER in text or f'"{_TOOL_TRIM_JSON_TAG}"' in text:
+        return text, 0
+
+    preview = text[:max_chars].rstrip()
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            json.loads(text)
+        except Exception:
+            compacted = f"{preview}\n...{_TOOL_TRIM_MARKER}，原长 {len(text)} 字符]"
+        else:
+            compacted = json.dumps(
+                {
+                    "_trimmed_by": _TOOL_TRIM_JSON_TAG,
+                    "orig_chars": len(text),
+                    "preview": preview,
+                },
+                ensure_ascii=False,
+            )
+    else:
+        compacted = f"{preview}\n...{_TOOL_TRIM_MARKER}，原长 {len(text)} 字符]"
+
+    if len(compacted) >= len(text):
+        return text, 0
+    return compacted, len(text) - len(compacted)
+
+
+def trim_old_tool_results(
+    contexts: list, max_chars: int = DEFAULT_MAX_TOOL_RESULT_CHARS
+) -> tuple[int, int]:
+    """精简已结束历史轮次中的超长工具回执（role='tool'），保留关键前缀与工具配对结构。
+
+    Returns:
+        (精简的消息条数, 省下的字符数)
+    """
+    if not isinstance(contexts, list) or not contexts:
+        return 0, 0
+
+    limit = max(100, int(max_chars))
+    trimmed_msgs = 0
+    saved_chars = 0
+
+    for msg in contexts:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+
+        content = msg.get("content")
+        if isinstance(content, str):
+            new_text, saved = _compact_tool_text(content, limit)
+            if saved > 0:
+                msg["content"] = new_text
+                trimmed_msgs += 1
+                saved_chars += saved
+        elif isinstance(content, list):
+            msg_saved = 0
+            for part in content:
+                if _get_part(part, "type") != "text":
+                    continue
+                text = _get_part(part, "text", "")
+                if not isinstance(text, str):
+                    continue
+                new_text, saved = _compact_tool_text(text, limit)
+                if saved > 0:
+                    msg_saved += saved
+                    if isinstance(part, dict):
+                        part["text"] = new_text
+                    else:
+                        part.text = new_text
+            if msg_saved > 0:
+                trimmed_msgs += 1
+                saved_chars += msg_saved
+
+    return trimmed_msgs, saved_chars
+
+
 def _read_bool(config: dict, key: str, default: bool) -> bool:
     val = config.get(key, default)
     if isinstance(val, bool):
@@ -381,7 +527,7 @@ _HOST_AUDIT_MESSAGES = {
 @register(
     PLUGIN_NAME,
     "yzy1007",
-    "艾宾浩斯缓存记忆：按自然天（凌晨切日）批量淡忘旧对话并瘦身历史 base64 图片，大幅提升前缀缓存命中率。",
+    "艾宾浩斯缓存记忆：按自然天（凌晨切日）批量淡忘旧对话，并自动瘦身历史图片、思考草稿与超长工具回执，兼顾类人记忆与高缓存命中率。",
     PLUGIN_VERSION,
 )
 class EbbinghausCachePlugin(Star):
@@ -394,8 +540,10 @@ class EbbinghausCachePlugin(Star):
 
         settings = self._read_settings()
         logger.info(
-            "[EbbinghausCache] loaded: day_trim=%s keep_days=%d cutoff_hour=%d "
-            "min_keep_turns=%d image_trim=%s keep_recent_images=%d placeholder_mode=%s",
+            "[EbbinghausCache] loaded v%s: day_trim=%s keep_days=%d cutoff_hour=%d "
+            "min_keep_turns=%d image_trim=%s keep_recent_images=%d placeholder_mode=%s "
+            "think_trim=%s tool_trim=%s max_tool_chars=%d",
+            PLUGIN_VERSION,
             settings["enable_day_trim"],
             settings["keep_days"],
             settings["day_cutoff_hour"],
@@ -403,6 +551,9 @@ class EbbinghausCachePlugin(Star):
             settings["enable_image_trim"],
             settings["keep_recent_images"],
             settings["image_placeholder_mode"],
+            settings["enable_think_trim"],
+            settings["enable_tool_trim"],
+            settings["max_tool_result_chars"],
         )
         self._log_host_config_audit(enable_day_trim=settings["enable_day_trim"])
 
@@ -441,6 +592,19 @@ class EbbinghausCachePlugin(Star):
             "image_placeholder_mode": _read_choice(
                 cfg, "image_placeholder_mode", DEFAULT_PLACEHOLDER_MODE, ("path", "fixed")
             ),
+            "enable_think_trim": _read_bool(
+                cfg, "enable_think_trim", DEFAULT_ENABLE_THINK_TRIM
+            ),
+            "enable_tool_trim": _read_bool(
+                cfg, "enable_tool_trim", DEFAULT_ENABLE_TOOL_TRIM
+            ),
+            "max_tool_result_chars": _read_int(
+                cfg,
+                "max_tool_result_chars",
+                DEFAULT_MAX_TOOL_RESULT_CHARS,
+                minimum=100,
+                maximum=4000,
+            ),
         }
 
     def _resolve_astrbot_timezone(self, event: AstrMessageEvent) -> str | None:
@@ -464,7 +628,7 @@ class EbbinghausCachePlugin(Star):
     async def on_llm_request(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
-        """请求发送前按艾宾浩斯天数窗口批量裁剪旧上下文，并降级旧 base64 图片。"""
+        """请求发送前按艾宾浩斯策略裁剪过期历史，并瘦身图片、思考草稿与超长工具回执。"""
         try:
             contexts = getattr(req, "contexts", None)
             if not isinstance(contexts, list) or not contexts:
@@ -498,13 +662,34 @@ class EbbinghausCachePlugin(Star):
                     placeholder_mode=settings["image_placeholder_mode"],
                 )
                 if trimmed > 0:
-                    est_tokens = saved_chars // 3
                     logger.info(
                         "[EbbinghausCache] image_trim trimmed=%d messages, "
-                        "saved_chars=%d, est_tokens=%d",
+                        "saved_chars=%d",
                         trimmed,
                         saved_chars,
-                        est_tokens,
+                    )
+
+            if settings["enable_think_trim"]:
+                think_trimmed, think_saved = trim_old_thinking(contexts)
+                if think_trimmed > 0:
+                    logger.info(
+                        "[EbbinghausCache] think_trim trimmed=%d messages, "
+                        "saved_chars=%d",
+                        think_trimmed,
+                        think_saved,
+                    )
+
+            if settings["enable_tool_trim"]:
+                tool_trimmed, tool_saved = trim_old_tool_results(
+                    contexts, max_chars=settings["max_tool_result_chars"]
+                )
+                if tool_trimmed > 0:
+                    logger.info(
+                        "[EbbinghausCache] tool_trim trimmed=%d messages, "
+                        "saved_chars=%d (max_chars=%d)",
+                        tool_trimmed,
+                        tool_saved,
+                        settings["max_tool_result_chars"],
                     )
         except Exception as exc:
             logger.warning("[EbbinghausCache] hook failed: %s", exc)

@@ -310,6 +310,82 @@ class TestEbbinghausCache(unittest.TestCase):
         }
         self.assertEqual(plugin_mod.audit_host_config(clean_cfg, enable_day_trim=True), [])
 
+    def test_14_trim_old_thinking_clears_plain_and_preserves_encrypted(self) -> None:
+        class DummyThinkPart:
+            def __init__(self, think: str, encrypted: str | None = None) -> None:
+                self.type = "think"
+                self.think = think
+                self.encrypted = encrypted
+
+        ctx = [
+            _user_msg("hi", "2026-12-01 10:00"),
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "think", "think": "长长的内部思考草稿" * 10, "encrypted": None},
+                    {"type": "text", "text": "真正说出口的话"},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "think", "think": "encrypted-summary", "encrypted": "sig_abc123"},
+                    {"type": "text", "text": "带签名回复"},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [DummyThinkPart("obj-think-draft")],
+                "reasoning_content": "legacy-reasoning",
+            },
+        ]
+        trimmed, saved = plugin_mod.trim_old_thinking(ctx)
+        self.assertEqual(trimmed, 2)
+        self.assertGreater(saved, 80)
+        # Plain think cleared to "" (field retained for DeepSeek/MiMo compatibility)
+        self.assertEqual(ctx[1]["content"][0]["think"], "")
+        self.assertEqual(ctx[1]["content"][1]["text"], "真正说出口的话")
+        # Encrypted think untouched
+        self.assertEqual(ctx[2]["content"][0]["think"], "encrypted-summary")
+        # Object think & top-level reasoning_content cleared to ""
+        self.assertEqual(ctx[3]["content"][0].think, "")
+        self.assertEqual(ctx[3]["reasoning_content"], "")
+        # Idempotent on second call
+        self.assertEqual(plugin_mod.trim_old_thinking(ctx), (0, 0))
+
+    def test_15_trim_old_tool_results_json_and_plain_text(self) -> None:
+        import json as _json
+
+        big_json = _json.dumps({"effect": "committed", "payload": "X" * 2000}, ensure_ascii=False)
+        big_plain = "RESULT_LINE " * 100
+        short_json = '{"ok": true}'
+        ctx = [
+            {"role": "tool", "tool_call_id": "c1", "content": big_json},
+            {"role": "tool", "tool_call_id": "c2", "content": big_plain},
+            {"role": "tool", "tool_call_id": "c3", "content": short_json},
+            {"role": "user", "content": [{"type": "text", "text": "A" * 2000}]},
+        ]
+        trimmed, saved = plugin_mod.trim_old_tool_results(ctx, max_chars=200)
+        self.assertEqual(trimmed, 2)
+        self.assertGreater(saved, 2000)
+
+        # JSON tool result stays valid compact JSON
+        parsed = _json.loads(ctx[0]["content"])
+        self.assertEqual(parsed["_trimmed_by"], "ebbinghaus_cache")
+        self.assertEqual(parsed["orig_chars"], len(big_json))
+        self.assertIn("committed", parsed["preview"])
+
+        # Plain text tool result truncated with marker
+        self.assertIn("[历史工具回执已精简", ctx[1]["content"])
+        self.assertLess(len(ctx[1]["content"]), len(big_plain))
+
+        # Short tool result & user message untouched
+        self.assertEqual(ctx[2]["content"], short_json)
+        self.assertEqual(len(ctx[3]["content"][0]["text"]), 2000)
+
+        # Idempotent on second call
+        self.assertEqual(plugin_mod.trim_old_tool_results(ctx, max_chars=200), (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
