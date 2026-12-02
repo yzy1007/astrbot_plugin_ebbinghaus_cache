@@ -26,7 +26,7 @@ from astrbot.api.star import Context, Star, register
 
 
 PLUGIN_NAME = "astrbot_plugin_ebbinghaus_cache"
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.2.1"
 
 DEFAULT_ENABLE_DAY_TRIM = True
 DEFAULT_KEEP_DAYS = 3
