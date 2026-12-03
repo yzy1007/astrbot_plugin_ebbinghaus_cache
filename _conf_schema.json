@@ -50,13 +50,19 @@
     "description": "启用历史思考草稿瘦身（推荐）",
     "type": "bool",
     "default": true,
-    "hint": "清空已结束旧轮次中的内部思考过程（think / reasoning_content），只留最终说出口的话；保留空字段兼容 DeepSeek/MiMo 等推理模型，可省约 20%~35% 历史 token 且不伤前缀缓存。"
+    "hint": "清空旧轮次中的内部思考过程，保留空字段兼容推理模型；最终思考在落库前清理，其余旧思考默认跨日集中清理，以减少前缀扰动。"
   },
   "enable_tool_trim": {
     "description": "启用历史超长工具回执精简（推荐）",
     "type": "bool",
     "default": true,
-    "hint": "把已结束旧轮次中超过字数上限的工具原始回执（如几千字 JSON）精简为简短摘要；JSON 回执仍保持合法 JSON 格式，可省约 20%~35% 历史 token 且不伤前缀缓存。"
+    "hint": "把旧轮次中超过字数上限的工具原始回执精简为简短摘要；JSON 回执仍保持合法格式，默认跨日集中清理，以减少前缀扰动。"
+  },
+  "trim_only_on_day_change": {
+    "description": "只在跨日时清理旧思考与工具回执（推荐）",
+    "type": "bool",
+    "default": true,
+    "hint": "最终回复的思考在落库前清空；其余旧思考与工具回执在跨日时集中处理，白天不改旧历史。关闭可恢复 0.3.0 的每轮全量扫描。"
   },
   "max_tool_result_chars": {
     "description": "历史工具回执保留字符上限",

@@ -2,7 +2,9 @@
 """Unit tests for astrbot_plugin_ebbinghaus_cache."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
+import asyncio
+from types import SimpleNamespace
 from pathlib import Path
 import sys
 import unittest
@@ -385,6 +387,249 @@ class TestEbbinghausCache(unittest.TestCase):
 
         # Idempotent on second call
         self.assertEqual(plugin_mod.trim_old_tool_results(ctx, max_chars=200), (0, 0))
+
+
+    def test_16_previous_days_scope_never_includes_today(self) -> None:
+        now = plugin_mod.resolve_now()
+        old_dt = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        today_dt = now.strftime("%Y-%m-%d %H:%M:%S")
+        ctx = [
+            _user_msg("old", old_dt),
+            {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+            {"role": "tool", "content": "X" * 400},
+            _user_msg("today", today_dt),
+            {"role": "assistant", "content": [{"type": "think", "think": "today-think"}]},
+            {"role": "tool", "content": "Y" * 400},
+        ]
+        scope = plugin_mod.previous_days_contexts(ctx, now=now)
+        self.assertEqual(scope, ctx[:3])
+        plugin_mod.trim_old_thinking(scope)
+        plugin_mod.trim_old_tool_results(scope, max_chars=100)
+        self.assertEqual(ctx[1]["content"][0]["think"], "")
+        self.assertIn("历史工具回执已精简", ctx[2]["content"])
+        self.assertEqual(ctx[4]["content"][0]["think"], "today-think")
+        self.assertEqual(ctx[5]["content"], "Y" * 400)
+        # Completely undated history is unknown, not permission to rewrite it.
+        self.assertIsNone(plugin_mod.previous_days_contexts([_user_msg("unknown")], now=now))
+        # First request of a new day has no current-day user in contexts yet:
+        # the entire provably old list is eligible.
+        self.assertEqual(plugin_mod.previous_days_contexts(ctx[:3], now=now), ctx[:3])
+
+    def test_17_request_hook_leaves_current_day_untouched(self) -> None:
+        now = plugin_mod.resolve_now()
+        old_dt = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        today_dt = now.strftime("%Y-%m-%d %H:%M:%S")
+        ctx = [
+            _user_msg("old", old_dt),
+            {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+            {"role": "tool", "content": "X" * 400},
+            _user_msg("today", today_dt),
+            {"role": "assistant", "content": [{"type": "think", "think": "today-think"}]},
+            {"role": "tool", "content": "Y" * 400},
+        ]
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_day_trim": False, "enable_image_trim": False,
+            "enable_think_trim": True, "enable_tool_trim": True,
+            "trim_only_on_day_change": True, "max_tool_result_chars": 100,
+        })
+        req = SimpleNamespace(contexts=ctx)
+        event = SimpleNamespace(unified_msg_origin=None)
+        asyncio.run(plugin.on_llm_request(event, req))
+        self.assertEqual(ctx[1]["content"][0]["think"], "")
+        self.assertIn("历史工具回执已精简", ctx[2]["content"])
+        self.assertEqual(ctx[4]["content"][0]["think"], "today-think")
+        self.assertEqual(ctx[5]["content"], "Y" * 400)
+        # A second request in the same logical day must be a true no-op even if
+        # new old-looking content appeared after the first request.
+        late_old = {"role": "assistant", "content": [{"type": "think", "think": "late-old-think"}]}
+        ctx.insert(3, late_old)
+        asyncio.run(plugin.on_llm_request(event, req))
+        self.assertEqual(late_old["content"][0]["think"], "late-old-think")
+
+    def test_18_agent_done_trims_only_latest_unencrypted_assistant(self) -> None:
+        old = {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]}
+        latest = {"role": "assistant", "content": [{"type": "think", "think": "new-think"}]}
+        encrypted = {"role": "assistant", "content": [{"type": "think", "think": "signed", "encrypted": "sig"}]}
+        run_context = SimpleNamespace(messages=[old, latest, encrypted])
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_think_trim": True, "trim_only_on_day_change": True,
+        })
+        asyncio.run(plugin.on_agent_done(None, run_context, SimpleNamespace(role="assistant")))
+        # The actual final assistant is the encrypted one and must be preserved;
+        # older messages, including the preceding assistant, are out of scope.
+        self.assertEqual(old["content"][0]["think"], "old-think")
+        self.assertEqual(latest["content"][0]["think"], "new-think")
+        self.assertEqual(encrypted["content"][0]["think"], "signed")
+        run_context.messages.pop()  # an ordinary final assistant
+        asyncio.run(plugin.on_agent_done(None, run_context, SimpleNamespace(role="assistant")))
+        self.assertEqual(latest["content"][0]["think"], "")
+        self.assertEqual(old["content"][0]["think"], "old-think")
+
+    def test_19_legacy_switch_restores_whole_history_request_trim(self) -> None:
+        ctx = [
+            {"role": "assistant", "content": [{"type": "think", "think": "old"}]},
+            {"role": "assistant", "content": [{"type": "think", "think": "latest"}]},
+            {"role": "tool", "content": "X" * 400},
+        ]
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_day_trim": False, "enable_image_trim": False,
+            "enable_think_trim": True, "enable_tool_trim": True,
+            "trim_only_on_day_change": False, "max_tool_result_chars": 100,
+        })
+        run_context = SimpleNamespace(messages=ctx)
+        asyncio.run(plugin.on_agent_done(None, run_context, SimpleNamespace(role="assistant")))
+        self.assertEqual(ctx[1]["content"][0]["think"], "latest")
+        asyncio.run(plugin.on_llm_request(
+            SimpleNamespace(unified_msg_origin=None), SimpleNamespace(contexts=ctx)))
+        self.assertEqual([m["content"][0]["think"] for m in ctx[:2]], ["", ""])
+        self.assertIn("历史工具回执已精简", ctx[2]["content"])
+
+    def test_20_day_scoped_trim_defaults_on_and_legacy_mode_is_available(self) -> None:
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={})
+        self.assertTrue(plugin._read_settings()["trim_only_on_day_change"])
+        plugin.config["trim_only_on_day_change"] = False
+        self.assertFalse(plugin._read_settings()["trim_only_on_day_change"])
+    def test_21_agent_done_supports_real_astrbot_message_objects(self) -> None:
+        from astrbot.core.agent.message import Message, ThinkPart
+
+        old = Message(role="assistant", content=[ThinkPart(think="old-object-think")])
+        latest = Message(role="assistant", content=[ThinkPart(think="latest-object-think")])
+        run_context = SimpleNamespace(messages=[old, latest])
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_think_trim": True, "trim_only_on_day_change": True,
+        })
+        asyncio.run(plugin.on_agent_done(None, run_context, SimpleNamespace(role="assistant")))
+        self.assertEqual(latest.content[0].think, "")
+        self.assertEqual(old.content[0].think, "old-object-think")
+    def test_22_register_decorator_stays_attached_to_plugin_class(self) -> None:
+        import ast
+        import inspect
+        from astrbot.core.star.star import star_map, star_registry
+
+        tree = ast.parse(inspect.getsource(plugin_mod))
+        plugin_class = next(node for node in tree.body
+                            if isinstance(node, ast.ClassDef)
+                            and node.name == "EbbinghausCachePlugin")
+        self.assertTrue(any(isinstance(decorator, ast.Call)
+                            and isinstance(decorator.func, ast.Name)
+                            and decorator.func.id == "register"
+                            for decorator in plugin_class.decorator_list))
+        metadata = star_map.get(plugin_mod.__name__)
+        self.assertIsNotNone(metadata)
+        self.assertIs(metadata.star_cls_type, plugin_mod.EbbinghausCachePlugin)
+        self.assertIn(metadata, star_registry)
+
+    def test_23_missing_datetime_warns_for_day_scoped_cleanup_even_without_day_trim(self) -> None:
+        bad_cfg = {"provider_settings": {"datetime_system_prompt": False}}
+        self.assertEqual(
+            plugin_mod.audit_host_config(
+                bad_cfg, enable_day_trim=False, trim_only_on_day_change=True),
+            ["missing_datetime_prompt"],
+        )
+        self.assertEqual(
+            plugin_mod.audit_host_config(
+                bad_cfg, enable_day_trim=False, trim_only_on_day_change=False),
+            [],
+        )
+    def test_24_undated_today_messages_are_not_guessed_to_be_old(self) -> None:
+        now = plugin_mod.resolve_now()
+        old_dt = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        today_dt = now.strftime("%Y-%m-%d %H:%M:%S")
+        ctx = [
+            _user_msg("provably-old", old_dt),
+            {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+            _user_msg("today-without-timestamp"),
+            {"role": "assistant", "content": [{"type": "think", "think": "today-think"}]},
+            _user_msg("today-with-timestamp", today_dt),
+        ]
+        scope = plugin_mod.previous_days_contexts(ctx, now=now)
+        self.assertEqual(scope, ctx[:2])
+        plugin_mod.trim_old_thinking(scope)
+        self.assertEqual(ctx[1]["content"][0]["think"], "")
+        self.assertEqual(ctx[3]["content"][0]["think"], "today-think")
+    def test_25_agent_done_error_path_preserves_history_and_visible_reasoning(self) -> None:
+        old = {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]}
+        run_context = SimpleNamespace(messages=[old])
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_think_trim": True, "trim_only_on_day_change": True,
+        })
+        asyncio.run(plugin.on_agent_done(None, run_context, SimpleNamespace(role="err")))
+        self.assertEqual(old["content"][0]["think"], "old-think")
+        final = {"role": "assistant", "content": [{"type": "think", "think": "new-final-think"}]}
+        run_context.messages.append(final)
+        response = SimpleNamespace(role="assistant", reasoning_content="visible-reasoning")
+        asyncio.run(plugin.on_agent_done(None, run_context, response))
+        self.assertEqual(old["content"][0]["think"], "old-think")
+        self.assertEqual(final["content"][0]["think"], "")
+        self.assertEqual(response.reasoning_content, "visible-reasoning")
+    def test_26_keep_recent_images_counts_images_not_messages(self) -> None:
+        ctx = [
+            {"role": "user", "content": [
+                {"type": "text", "text": "[Image from tool 'draw', path='/img/first.png']"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 500}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "[Image from tool 'draw', path='/img/b.png']"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "B" * 300}},
+                {"type": "text", "text": "[Image from tool 'draw', path='/img/c.png']"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "C" * 300}},
+                {"type": "text", "text": "[Image from tool 'draw', path='/img/latest.png']"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "D" * 300}},
+            ]},
+        ]
+        trimmed, saved = plugin_mod.trim_base64_images(ctx, keep_recent=1, placeholder_mode="path")
+        self.assertEqual(trimmed, 2)
+        self.assertGreaterEqual(saved, 1100)
+        self.assertEqual(ctx[0]["content"][1]["type"], "text")
+        self.assertEqual(ctx[1]["content"][1]["type"], "text")
+        self.assertEqual(ctx[1]["content"][3]["type"], "text")
+        self.assertEqual(ctx[1]["content"][5]["type"], "image_url")
+
+    def test_27_timestamped_tool_image_is_not_a_clean_turn_boundary(self) -> None:
+        msg = {"role": "user", "content": [
+            {"type": "text", "text": "[Image from tool 'draw', path='/img/a.png']"},
+            {"type": "text", "text": "<system_reminder>Current datetime: 2026-12-03 08:00:00</system_reminder>"},
+        ]}
+        self.assertFalse(plugin_mod.is_clean_user_turn_start(msg))
+    def test_28_config_change_allows_one_more_trim_and_cids_are_isolated(self) -> None:
+        now = plugin_mod.resolve_now()
+        old_dt = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_day_trim": False, "enable_image_trim": False,
+            "enable_think_trim": False, "enable_tool_trim": True,
+            "trim_only_on_day_change": True, "max_tool_result_chars": 100,
+        })
+        ctx = [_user_msg("old", old_dt), {"role": "tool", "content": "X" * 400}]
+        req = SimpleNamespace(contexts=ctx, conversation=SimpleNamespace(cid="a"))
+        event = SimpleNamespace(unified_msg_origin="private:test")
+        asyncio.run(plugin.on_llm_request(event, req))
+        self.assertIn("历史工具回执已精简", ctx[1]["content"])
+        ctx.append({"role": "assistant", "content": [{"type": "think", "think": "new-old-think"}]})
+        plugin.config["enable_think_trim"] = True
+        asyncio.run(plugin.on_llm_request(event, req))
+        self.assertEqual(ctx[2]["content"][0]["think"], "")
+        other = [_user_msg("old", old_dt), {"role": "tool", "content": "Y" * 400}]
+        asyncio.run(plugin.on_llm_request(event, SimpleNamespace(
+            contexts=other, conversation=SimpleNamespace(cid="b"))))
+        self.assertIn("历史工具回执已精简", other[1]["content"])
+
+    def test_29_unknown_date_does_not_mark_day_done_and_can_retry(self) -> None:
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_day_trim": False, "enable_image_trim": False,
+            "enable_think_trim": True, "enable_tool_trim": False,
+            "trim_only_on_day_change": True,
+        })
+        msg = _user_msg("undated")
+        ctx = [msg, {"role": "assistant", "content": [{"type": "think", "think": "old"}]}]
+        req = SimpleNamespace(contexts=ctx)
+        event = SimpleNamespace(unified_msg_origin="private:undated")
+        asyncio.run(plugin.on_llm_request(event, req))
+        self.assertEqual(ctx[1]["content"][0]["think"], "old")
+        self.assertEqual(plugin._day_scoped_trim_done, {})
+        old_dt = (plugin_mod.resolve_now() - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        msg["content"].append({"type": "text", "text": f"<system_reminder>Current datetime: {old_dt}</system_reminder>"})
+        asyncio.run(plugin.on_llm_request(event, req))
+        self.assertEqual(ctx[1]["content"][0]["think"], "")
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@
 | **本插件按 3 天凌晨切日 + 推荐配置 `full`** | **86% ~ 99.6%** | **75%+** | 单次 ~12 万（约 **5.0~5.9 万** 等效原价/次） |
 | **v0.3.0 再开启思考草稿 + 工具回执瘦身** | **86% ~ 99.6%** | **75%+** | 历史隐形废料再砍 **~60%+**，单次降至 **~8 万** 级别 |
 
-> 清理思考草稿与工具回执时，**每次只处理刚结束并落在对话最末尾的那一轮**，落盘后永不再回头改动，因此**完全不破坏前缀缓存**！
+> **v0.3.1 缓存稳定性修复**：最终回复的未加密思考草稿在 `on_agent_done` 中、写回历史前清空；其余旧思考与工具回执默认只在跨逻辑日时集中清理，白天不再反复改写旧历史。任何删除旧内容的操作都会使对应前缀失效，因此不再承诺“完全不破坏缓存”；按天淡忘后的第一次重算属于预期行为。
 
 ---
 
@@ -41,16 +41,16 @@
 
 ### 1. 艾宾浩斯按天批量淡忘（`enable_day_trim`）
 - **贴合遗忘曲线拐点**：默认保留最近 **`3` 个自然天**（含当天，覆盖约 2~3 天完整对话原文；更早的重要记忆交给独立长期记忆插件处理）。
-- **凌晨睡眠切日（`day_cutoff_hour: 4`）**：默认凌晨 **4:00** 作为新一天分界，模拟睡眠巩固记忆。熬夜聊到凌晨 1、2 点不会在零点断缓存；睡醒发第一句时一次性淡忘最老那天，**之后整天前缀纹丝不动**。
+- **凌晨睡眠切日（`day_cutoff_hour: 4`）**：默认凌晨 **4:00** 作为新一天分界，模拟睡眠巩固记忆。熬夜聊到凌晨 1、2 点不会在零点断缓存；睡醒发第一句时一次性淡忘最老那天，**按天删除本身不在同一天反复改写前缀**（图片按保留窗口降级、system/工具定义变化等其他因素仍可能改变前缀）。
 - **久未聊天防失忆保底（`min_keep_turns: 40`）**：哪怕隔了几天没聊，也会至少保留最近 N 轮对话，绝不变成空白。
 - **自动对齐时区 & 保护系统消息**：自动读取 AstrBot 配置中的 `timezone`（兼容 Docker 默认 UTC 环境），裁剪时自动跳过开头的 `system` 消息并严格对齐干净的用户发言起点。
 
-### 2. 历史思考草稿瘦身（`enable_think_trim`，v0.3.0 新增）
-- 在新一轮开始前，清空已结束旧轮次里的思考链内容（`think` / `reasoning_content`），只保留 AI 真正说出口的话。
+### 2. 历史思考草稿瘦身（`enable_think_trim`）
+- 最终回复的未加密思考在 `on_agent_done` 中、写回历史前清空，不等到下一轮再改旧消息；其余旧思考默认只在跨逻辑日时清理。只保留 AI 真正说出口的话。
 - **深度兼容推理模型**：保留空 `think: ""` 字段（满足 DeepSeek V4 / MiMo 等要求历史保留 `reasoning_content` 键的接口规范，不报 400）；若检测到加密思维签名（`encrypted` 非空，如部分 Claude / Gemini 场景）则自动跳过，安全无副作用。
 
-### 3. 历史超长工具回执精简（`enable_tool_trim`，v0.3.0 新增）
-- 把已结束旧轮次中超过 `max_tool_result_chars`（默认 **300** 字）的 `role: "tool"` 原始返回压缩为简短预览摘要。
+### 3. 历史超长工具回执精简（`enable_tool_trim`）
+- 默认只在跨逻辑日时，把此前已超过 `max_tool_result_chars`（默认 **300** 字）的 `role: "tool"` 原始返回压缩为简短预览摘要；当天内不反复修改旧回执。
 - **JSON 格式保护**：若原工具回执为合法 JSON，精简后仍输出合法的紧凑 JSON（`{"_trimmed_by":"ebbinghaus_cache","orig_chars":...,"preview":...}`），兼容 Gemini / OpenAI 严格工具结构校验，且天然幂等不重复裁剪。
 
 ### 4. 历史图片 base64 瘦身（`enable_image_trim`）
@@ -98,9 +98,10 @@
 | `enable_image_trim` | `true` | 启用历史图片 base64 瘦身 |
 | `keep_recent_images` | `1` | 保留最近几张历史图片原图（0 表示旧图全降级） |
 | `image_placeholder_mode` | `"path"` | `"path"` 为 `[图片已存档: 路径]`；`"fixed"` 为 `[图片]` |
-| `enable_think_trim` | `true` | 启用历史思考草稿瘦身（v0.3.0 新增） |
-| `enable_tool_trim` | `true` | 启用历史超长工具回执精简（v0.3.0 新增） |
-| `max_tool_result_chars` | `300` | 历史工具回执保留字符上限（100~4000，v0.3.0 新增） |
+| `enable_think_trim` | `true` | 启用历史思考草稿瘦身；最终思考在落库前清理 |
+| `enable_tool_trim` | `true` | 启用历史超长工具回执精简 |
+| `trim_only_on_day_change` | `true` | 旧思考与工具回执只在跨日时集中清理；关闭可恢复 0.3.0 的每轮全量扫描（v0.3.1 新增） |
+| `max_tool_result_chars` | `300` | 历史工具回执保留字符上限（100~4000） |
 
 ---
 
@@ -110,6 +111,11 @@
   A：不会。短期窗口保留最近 2~3 天一字不差的原话与语气；更早的重要事件、约定与偏好交给长期记忆插件或知识库负责，两者分工协作反而最像真人记忆。
 - **Q：清掉旧思考草稿和旧工具回执，会影响 AI 记住刚才聊了什么吗？**
   A：不会。AI 真正说出口的每一句话、你发的每一句话都原封不动保留着，删掉的只是几天前的内心打草稿过程和冗长技术回执。
+- **Q：为什么总 token 降了，单次缓存命中率反而可能下降？**
+  A：命中率是比例，分母变小后，即使未缓存 token 的绝对量没变，百分比也会下降。评估费用请看：**等效原价 token = 未缓存 token + 缓存命中 token × 缓存价格比例**。供应端缓存到期、system/工具定义变化也会降低命中，不能全部归因于历史瘦身。
+- **Q：按天淡忘后的第一次调用命中率为 0%，是不是故障？**
+  A：不一定。删除旧原话后，这部分前缀不可能继续命中；它属于每天一次的计划内重算。应观察全天平均命中率和等效原价 token，而不是单次峰值。
+
 - **Q：我是用 Docker 部署的，容器时间是 UTC，凌晨 4 点会不会算错？**
   A：不会。插件会优先读取 AstrBot 主配置里的 `timezone`（如 `Asia/Shanghai`），与 AstrBot 注入时间戳保持同一时区。
 
@@ -120,10 +126,10 @@
 重启 AstrBot 后，在 WebUI「数据与日志」中可以看到加载日志：
 
 ```text
-[EbbinghausCache] loaded v0.3.0: day_trim=True keep_days=3 cutoff_hour=4 min_keep_turns=40 image_trim=True keep_recent_images=1 placeholder_mode=path think_trim=True tool_trim=True max_tool_chars=300
+[EbbinghausCache] loaded v0.3.1: day_trim=True keep_days=3 cutoff_hour=4 min_keep_turns=40 image_trim=True keep_recent_images=1 placeholder_mode=path think_trim=True tool_trim=True day_scoped_trim=True max_tool_chars=300
 ```
 
-触发按天淡忘或瘦身时，也会输出清晰的统计日志（如 `day_trim` / `think_trim` / `tool_trim` / `image_trim`）。
+触发按天淡忘或瘦身时，也会输出清晰的统计日志（如 `day_trim` / `think_trim` / `tool_trim` / `image_trim` / `final_think_trim`）。`final_think_trim` 只处理刚完成的最终回复，不扫描旧历史。
 
 ---
 
