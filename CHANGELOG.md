@@ -1,5 +1,12 @@
 # 更新日志 (Changelog)
 
+## v0.3.2 (2026-12-22)
+- 修复按天裁剪误删人格预设对话（`begin_dialogs`）的问题：AstrBot 4.30.5 注入在上下文开头的 `_no_save` 预设消息（如通过 `personas.begin_dialogs` 注入的多条人格预设对话）原先会被当成旧历史删除、下一轮又被重新注入，导致连续两轮前缀变化；现在开头连续的 `role=="system"` 或 `_no_save is True` 消息统一进入保护区，`first_non_system` 与保底轮数回退都不会切进保护区
+- 新增可选的**裁剪前归档**（`enable_trim_archive`，默认关闭）：在按天删除、图片降级、思考清空、工具回执精简之前，先把原始消息追加写入本地 JSONL（只增不减）；被归档消息中的 base64 图片可按 `archive_images` 解码保存到 `images/` 并把归档内 URL 替换为相对路径；`archive_keep_days` 默认 0 永久保留；同一逻辑日同一消息 sha256 去重
+- 归档采用 fail-closed：创建目录、写图片、写 JSONL 任一步失败都会抛出 `ArchiveError` 并跳过该类裁剪，绝不“归档失败还照删”；hook 层每类裁剪独立兜底，互不影响，也不影响本轮请求
+- 支持 `archive_dir` 自定义归档目录；留空时优先使用 AstrBot 插件数据目录的 `archive` 子目录，不可用时回退到 `data/plugin_data/astrbot_plugin_ebbinghaus_cache/archive`
+- 说明：关闭思考裁剪（`enable_think_trim=false`）由配置文件决定，本版本未修改任何既有默认值（`keep_days`/`day_cutoff_hour`/`min_keep_turns`/`enable_tool_trim`/`enable_image_trim` 等保持 0.3.1 行为）；历史图片占位路径正则未在本次范围内
+
 ## v0.3.1 (2026-12-03)
 - 修复 0.3.0 每轮扫描并改写旧历史可能削弱前缀缓存的问题：新增 `trim_only_on_day_change`（默认开启），旧思考草稿与工具回执只在跨逻辑日时集中清理，白天不再反复修改旧内容
 - 最终回复的未加密思考草稿改在公开的 `on_agent_done` 钩子中、写回历史前清空；这部分内容尚未进入后续请求，不必等跨日再删。异常/报错完成路径不处理旧 assistant，可见 reasoning 不变

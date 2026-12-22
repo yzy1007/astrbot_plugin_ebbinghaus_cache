@@ -37,13 +37,13 @@
 
 ---
 
-## 四重核心能力（均可独立开关）
+## 核心能力（均可独立开关）
 
 ### 1. 艾宾浩斯按天批量淡忘（`enable_day_trim`）
 - **贴合遗忘曲线拐点**：默认保留最近 **`3` 个自然天**（含当天，覆盖约 2–3 天完整对话原文；更早的重要记忆交给独立长期记忆插件处理）。
 - **凌晨睡眠切日（`day_cutoff_hour: 4`）**：默认凌晨 **4:00** 作为新一天分界，模拟睡眠巩固记忆。熬夜聊到凌晨 1、2 点不会在零点断缓存；睡醒发第一句时一次性淡忘最老那天，**按天删除本身不在同一天反复改写前缀**（图片按保留窗口降级、system/工具定义变化等其他因素仍可能改变前缀）。
 - **久未聊天防失忆保底（`min_keep_turns: 40`）**：哪怕隔了几天没聊，也会至少保留最近 N 轮对话，绝不变成空白。
-- **自动对齐时区 & 保护系统消息**：自动读取 AstrBot 配置中的 `timezone`（兼容 Docker 默认 UTC 环境），裁剪时自动跳过开头的 `system` 消息并严格对齐干净的用户发言起点。
+- **自动对齐时区 & 保护系统消息/人格预设**：自动读取 AstrBot 配置中的 `timezone`（兼容 Docker 默认 UTC 环境），裁剪时自动跳过开头连续的 `system` 消息以及 AstrBot 注入的 `_no_save` 人格预设对话（`begin_dialogs`），并严格对齐干净的用户发言起点。
 
 ### 2. 历史思考草稿瘦身（`enable_think_trim`）
 - 最终回复的未加密思考在 `on_agent_done` 中、写回历史前清空，不等到下一轮再改旧消息；其余旧思考默认只在跨逻辑日时清理。只保留 AI 真正说出口的话。
@@ -59,6 +59,11 @@
 ### 5. 配置免重启生效 & 启动自检提醒
 - WebUI 修改配置并保存后，下一条消息立即生效，无需重启。
 - 插件启动时只读体检 AstrBot 主配置，若发现未开时间注入、`trim_turns=1` 或 `skills_like` 等常见毁缓存设置，会在日志中友好提醒（只提示，绝不修改你的配置）。
+
+### 6. 裁剪前归档（`enable_trim_archive`，默认关闭）
+- 开启后，在按天删除、图片降级、思考清空、工具回执精简之前，先把原始消息追加写入 `<archive_dir>/<逻辑日>.jsonl`（只增不减），每行包含 `schema`、`archived_at`、`logical_date`、`reason`、`scope`、`sha256`、`message`、`images`；同一逻辑日同一消息 sha256 只写一次。
+- 归档消息中的 base64 图片在 `archive_images=true` 时会解码保存为 `images/<sha256>.<ext>`，并把归档内的 URL 替换为相对路径；关闭时不解码，仅记为 `[image not archived]`。`archive_keep_days` 默认 `0`（永久保留）。
+- **fail-closed**：创建目录、写图片或写 JSONL 任一步失败都会跳过该类裁剪并记录 warning，绝不“归档失败还照删”；不会修改被裁剪消息的内容（除裁剪本身原有的修改）。
 
 ---
 
@@ -102,6 +107,10 @@
 | `enable_tool_trim` | `true` | 启用历史超长工具回执精简 |
 | `trim_only_on_day_change` | `true` | 旧思考与工具回执只在跨日时集中清理；关闭可恢复 0.3.0 的每轮全量扫描（v0.3.1 新增） |
 | `max_tool_result_chars` | `300` | 历史工具回执保留字符上限（100–4000） |
+| `enable_trim_archive` | `false` | 启用裁剪前归档（只增不减、fail-closed；v0.3.2 新增，默认关闭） |
+| `archive_dir` | `""` | 归档目录；留空自动使用插件数据目录下的 `archive` |
+| `archive_images` | `true` | 归档时解码保存 base64 图片到 `images/` |
+| `archive_keep_days` | `0` | 归档保留天数；`0` 永久保留（0–3650） |
 
 ---
 
@@ -130,7 +139,7 @@
 重启 AstrBot 后，在 WebUI「数据与日志」中可以看到加载日志：
 
 ```text
-[EbbinghausCache] loaded v0.3.1: day_trim=True keep_days=3 cutoff_hour=4 min_keep_turns=40 image_trim=True keep_recent_images=1 placeholder_mode=path think_trim=True tool_trim=True day_scoped_trim=True max_tool_chars=300
+[EbbinghausCache] loaded v0.3.2: day_trim=True keep_days=3 cutoff_hour=4 min_keep_turns=40 image_trim=True keep_recent_images=1 placeholder_mode=path think_trim=True tool_trim=True day_scoped_trim=True max_tool_chars=300 trim_archive=False archive_dir= archive_images=True archive_keep_days=0
 ```
 
 触发按天淡忘或瘦身时，也会输出清晰的统计日志（如 `day_trim` / `think_trim` / `tool_trim` / `image_trim` / `final_think_trim`）。`final_think_trim` 只处理刚完成的最终回复，不扫描旧历史。

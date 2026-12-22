@@ -69,5 +69,29 @@
     "type": "int",
     "default": 300,
     "hint": "仅对已结束轮次的 tool 消息生效，超出此字符数时自动精简（范围 100~4000，默认 300）。"
+  },
+  "enable_trim_archive": {
+    "description": "启用裁剪前归档（只增不减，fail-closed）",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，在按天删除、图片降级、思考清空、工具回执精简之前，先把原始消息追加写入本地 JSONL 归档；归档失败会跳过该类裁剪，不会“归档失败还照删”。默认关闭。"
+  },
+  "archive_dir": {
+    "description": "归档目录（留空自动使用插件数据目录）",
+    "type": "string",
+    "default": "",
+    "hint": "留空时优先写入 AstrBot 插件数据目录下的 archive，不可用时回退到 data/plugin_data/astrbot_plugin_ebbinghaus_cache/archive。"
+  },
+  "archive_images": {
+    "description": "归档时解码保存 base64 图片",
+    "type": "bool",
+    "default": true,
+    "hint": "开启时把归档消息里的 base64 图片解码写入归档目录的 images/ 并替换为相对路径；关闭时不保存图片，仅在归档消息中记为 [image not archived]。"
+  },
+  "archive_keep_days": {
+    "description": "归档保留天数（0 表示永久保留）",
+    "type": "int",
+    "default": 0,
+    "hint": "0 为永久不清理；大于 0 时在写归档时顺带清理早于该天数的 JSONL 文件与不再被任何归档引用的图片（范围 0~3650）。"
   }
 }

@@ -3,7 +3,7 @@ display_name: 艾宾浩斯缓存记忆
 short_desc: 艾宾浩斯按天淡忘 + 思考草稿/工具回执/图片瘦身，大幅省 token 并稳住前缀缓存
 author: yzy1007
 license: MIT
-version: 0.3.1
+version: 0.3.2
 repo: https://github.com/yzy1007/astrbot_plugin_ebbinghaus_cache
 desc: 基于艾宾浩斯遗忘曲线的上下文裁剪与前缀缓存优化插件：按自然天（凌晨切日）批量淡忘旧对话，并自动瘦身历史思考草稿、超长工具回执与 base64 图片，大幅提升大模型前缀缓存命中率、降低 token 费用。
 description: |

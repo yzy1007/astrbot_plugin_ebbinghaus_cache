@@ -2,11 +2,16 @@
 """Unit tests for astrbot_plugin_ebbinghaus_cache."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import asyncio
-from types import SimpleNamespace
+import base64
+import copy
+import hashlib
+import json
 from pathlib import Path
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
@@ -50,6 +55,18 @@ def _tool_turn(user_text: str, dt_str: str, img_path: str, b64: str) -> list[dic
         },
         _asst_msg("done"),
     ]
+
+
+def _begin_dialog_msgs(pairs: int = 18) -> list[dict]:
+    msgs: list[dict] = []
+    for i in range(pairs):
+        msgs.append({"role": "user", "content": f"预设用户问-{i}", "_no_save": True})
+        msgs.append({"role": "assistant", "content": f"预设助手答-{i}", "_no_save": True})
+    return msgs
+
+
+def _png_b64_url(raw: bytes) -> str:
+    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
 
 
 class DummyPart:
@@ -630,6 +647,570 @@ class TestEbbinghausCache(unittest.TestCase):
         msg["content"].append({"type": "text", "text": f"<system_reminder>Current datetime: {old_dt}</system_reminder>"})
         asyncio.run(plugin.on_llm_request(event, req))
         self.assertEqual(ctx[1]["content"][0]["think"], "")
+
+    def test_30_begin_dialogs_no_save_preset_messages_are_protected(self) -> None:
+        begin = _begin_dialog_msgs(18)
+        self.assertEqual(len(begin), 36)
+        ctx = list(begin) + [
+            _user_msg("nov28-old", "2026-11-28 10:00"),
+            _asst_msg("r1"),
+            _user_msg("nov29", "2026-11-29 10:00"),
+            _asst_msg("r2"),
+            _user_msg("nov30", "2026-11-30 10:00"),
+            _asst_msg("r3"),
+            _user_msg("dec01", "2026-12-01 09:00"),
+            _asst_msg("r4"),
+        ]
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0,
+            now=datetime(2026, 12, 1, 9, 5),
+        )
+        self.assertEqual(dropped, 2)
+        self.assertEqual(rem, 42)
+        self.assertEqual(ctx[:36], begin)
+        self.assertTrue(all(m.get("_no_save") is True for m in ctx[:36]))
+        self.assertEqual(ctx[36]["content"][0]["text"], "nov29")
+
+        # 同一逻辑日再次调用不应再改动前缀
+        snapshot = copy.deepcopy(ctx)
+        self.assertEqual(
+            plugin_mod.trim_contexts_by_ebbinghaus_days(
+                ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0,
+                now=datetime(2026, 12, 1, 21, 0),
+            ),
+            (0, 0),
+        )
+        self.assertEqual(ctx, snapshot)
+
+    def test_31_begin_dialogs_min_keep_and_system_mix_protected(self) -> None:
+        begin = _begin_dialog_msgs(18)
+        # 短历史 + 保底轮数不会切进 _no_save 区
+        ctx_short = list(begin) + [
+            _user_msg("old-a", "2026-11-10 10:00"),
+            _asst_msg("oa"),
+            _user_msg("old-b", "2026-11-10 11:00"),
+            _asst_msg("ob"),
+        ]
+        snapshot = copy.deepcopy(ctx_short)
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx_short, keep_days=3, day_cutoff_hour=4, min_keep_turns=40,
+            now=datetime(2026, 11, 20, 12, 0),
+        )
+        self.assertEqual((dropped, rem), (0, 0))
+        self.assertEqual(ctx_short, snapshot)
+        self.assertEqual(ctx_short[:36], begin)
+
+        # 长历史 + 保底轮数：回退只删保护区之后的旧消息
+        ctx_long = list(begin)
+        for i in range(10):
+            ctx_long.append(_user_msg(f"old-{i}", f"2026-11-10 10:0{i}"))
+            ctx_long.append(_asst_msg(f"ans-{i}"))
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx_long, keep_days=3, day_cutoff_hour=4, min_keep_turns=4,
+            now=datetime(2026, 11, 20, 12, 0),
+        )
+        self.assertEqual(dropped, 12)
+        self.assertEqual(rem, 44)
+        self.assertEqual(ctx_long[:36], begin)
+        self.assertEqual(ctx_long[36]["content"][0]["text"], "old-6")
+
+        # _no_save 与开头 system 混排都在保护区
+        mixed_prefix = [
+            {"role": "system", "content": "sys-1"},
+            {"role": "user", "content": "preset-q", "_no_save": True},
+            {"role": "assistant", "content": "preset-a", "_no_save": True},
+            {"role": "system", "content": "sys-2"},
+            {"role": "user", "content": "preset-q2", "_no_save": True},
+            {"role": "assistant", "content": "preset-a2", "_no_save": True},
+        ]
+        ctx_mixed = list(mixed_prefix) + [
+            _user_msg("nov28", "2026-11-28 10:00"),
+            _asst_msg("r1"),
+            _user_msg("dec01", "2026-12-01 09:00"),
+            _asst_msg("r2"),
+        ]
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx_mixed, keep_days=3, day_cutoff_hour=4, min_keep_turns=0,
+            now=datetime(2026, 12, 1, 9, 5),
+        )
+        self.assertEqual(dropped, 2)
+        self.assertEqual(rem, 8)
+        self.assertEqual(ctx_mixed[:6], mixed_prefix)
+        self.assertEqual(ctx_mixed[6]["content"][0]["text"], "dec01")
+
+    def test_32_trim_archive_capture_writes_jsonl_images_and_dedupes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = plugin_mod.TrimArchive(
+                archive_dir=tmp,
+                images=True,
+                keep_days=0,
+                scope={"umo": "private:1", "conversation_id": "cid-1"},
+                logical_day=date(2026, 12, 1),
+            )
+            raw_img = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+            img_url = _png_b64_url(raw_img)
+            msg = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "[Image from tool 'draw', path='/img/a.png']"},
+                    {"type": "image_url", "image_url": {"url": img_url, "id": "/img/a.png"}},
+                ],
+            }
+            original_snapshot = copy.deepcopy(msg)
+            expected_canonical = json.dumps(
+                msg, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            )
+            expected_sha = hashlib.sha256(expected_canonical.encode("utf-8")).hexdigest()
+            expected_img_sha = hashlib.sha256(raw_img).hexdigest()
+
+            self.assertTrue(archive.capture(msg, "image_trim"))
+            # 归档不得修改原消息对象
+            self.assertEqual(msg, original_snapshot)
+
+            jsonl_path = Path(tmp) / "2026-12-01.jsonl"
+            self.assertTrue(jsonl_path.is_file())
+            lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            row = json.loads(lines[0])
+            self.assertEqual(row["schema"], 1)
+            self.assertEqual(row["logical_date"], "2026-12-01")
+            self.assertEqual(row["reason"], "image_trim")
+            self.assertEqual(row["scope"], {"umo": "private:1", "conversation_id": "cid-1"})
+            self.assertEqual(row["sha256"], expected_sha)
+            self.assertIn("T", row["archived_at"])
+            rel_path = f"images/{expected_img_sha}.png"
+            self.assertEqual(row["message"]["content"][1]["image_url"]["url"], rel_path)
+            self.assertEqual(
+                row["images"],
+                [{
+                    "part_index": 1,
+                    "sha256": expected_img_sha,
+                    "mime": "image/png",
+                    "ext": "png",
+                    "path": rel_path,
+                }],
+            )
+            image_path = Path(tmp) / "images" / f"{expected_img_sha}.png"
+            self.assertEqual(image_path.read_bytes(), raw_img)
+
+            # 同一 logical_date 相同 sha 只写一次；新实例读已有 JSONL 去重
+            self.assertFalse(archive.capture(msg, "image_trim"))
+            self.assertEqual(len(jsonl_path.read_text(encoding="utf-8").splitlines()), 1)
+            archive2 = plugin_mod.TrimArchive(
+                archive_dir=tmp, logical_day=date(2026, 12, 1)
+            )
+            self.assertFalse(archive2.capture(msg, "day_trim"))
+
+            # 跳过 _no_save
+            no_save_msg = {"role": "user", "content": "预设", "_no_save": True}
+            self.assertFalse(archive.capture(no_save_msg, "day_trim"))
+            self.assertEqual(len(jsonl_path.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 不同消息可继续写入
+            msg2 = {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}
+            self.assertTrue(archive.capture(msg2, "think_trim"))
+            lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            row2 = json.loads(lines[1])
+            self.assertEqual(row2["reason"], "think_trim")
+            self.assertEqual(row2["sha256"], hashlib.sha256(
+                json.dumps(msg2, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":")).encode("utf-8")
+            ).hexdigest())
+
+    def test_33_trim_archive_images_disabled_keep_days_and_message_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_img = b"\xff\xd8fake-jpeg"
+            img_url = "data:image/jpeg;base64," + base64.b64encode(raw_img).decode("ascii")
+            msg = {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": img_url}}],
+            }
+            archive = plugin_mod.TrimArchive(
+                archive_dir=tmp, images=False, keep_days=0,
+                scope={"umo": "u"}, logical_day=date(2026, 12, 1),
+            )
+            self.assertTrue(archive.capture(msg, "image_trim"))
+            row = json.loads(
+                (Path(tmp) / "2026-12-01.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()[0]
+            )
+            self.assertEqual(
+                row["message"]["content"][0]["image_url"]["url"],
+                "[image not archived]",
+            )
+            self.assertEqual(row["images"], [])
+            self.assertFalse((Path(tmp) / "images").exists())
+
+            # 对象形态（Message-like）也能归档成纯 dict
+            class ObjPart:
+                def __init__(self) -> None:
+                    self.type = "text"
+                    self.text = "obj-text"
+
+            class ObjMsg:
+                def __init__(self) -> None:
+                    self.role = "assistant"
+                    self.content = [ObjPart()]
+
+            archive_obj = plugin_mod.TrimArchive(
+                archive_dir=tmp, logical_day=date(2026, 12, 2),
+            )
+            self.assertTrue(archive_obj.capture(ObjMsg(), "think_trim"))
+            row_obj = json.loads(
+                (Path(tmp) / "2026-12-02.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()[0]
+            )
+            self.assertEqual(
+                row_obj["message"],
+                {"role": "assistant", "content": [{"type": "text", "text": "obj-text"}]},
+            )
+
+            # keep_days 清理：删过期 JSONL 与孤儿图片，保留仍被引用的图片
+            kd_dir = Path(tmp) / "keep"
+            (kd_dir / "images").mkdir(parents=True)
+            old_raw = b"old-image"
+            old_img_name = f"{hashlib.sha256(old_raw).hexdigest()}.png"
+            (kd_dir / "images" / old_img_name).write_bytes(old_raw)
+            keep_raw = b"keep-image"
+            keep_img_name = f"{hashlib.sha256(keep_raw).hexdigest()}.png"
+            (kd_dir / "images" / keep_img_name).write_bytes(keep_raw)
+            orphan_name = "orphan.png"
+            (kd_dir / "images" / orphan_name).write_bytes(b"orphan")
+            (kd_dir / "2026-11-20.jsonl").write_text(
+                json.dumps({"sha256": "x", "images": [{"path": f"images/{old_img_name}"}]}) + "\n",
+                encoding="utf-8",
+            )
+            (kd_dir / "2026-12-01.jsonl").write_text(
+                json.dumps({"sha256": "y", "images": [{"path": f"images/{keep_img_name}"}]}) + "\n",
+                encoding="utf-8",
+            )
+            kd_archive = plugin_mod.TrimArchive(
+                archive_dir=kd_dir, keep_days=5, logical_day=date(2026, 12, 3),
+            )
+            self.assertTrue(kd_archive.capture({"role": "user", "content": "new"}, "day_trim"))
+            self.assertFalse((kd_dir / "2026-11-20.jsonl").exists())
+            self.assertTrue((kd_dir / "2026-12-01.jsonl").exists())
+            self.assertTrue((kd_dir / "2026-12-03.jsonl").exists())
+            self.assertFalse((kd_dir / "images" / old_img_name).exists())
+            self.assertFalse((kd_dir / "images" / orphan_name).exists())
+            self.assertTrue((kd_dir / "images" / keep_img_name).exists())
+
+    def test_34_archive_failure_is_fail_closed_in_trim_functions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = Path(tmp) / "blocked"
+            blocked.write_text("not a directory", encoding="utf-8")
+
+            def make_archive() -> object:
+                return plugin_mod.TrimArchive(
+                    archive_dir=blocked, scope={"umo": "u"},
+                    logical_day=date(2026, 12, 1),
+                )
+
+            # day_trim
+            ctx = [
+                _user_msg("old", "2026-11-28 10:00"),
+                _asst_msg("r1"),
+                _user_msg("new", "2026-12-01 09:00"),
+                _asst_msg("r2"),
+            ]
+            snapshot = copy.deepcopy(ctx)
+            with self.assertRaises(plugin_mod.ArchiveError):
+                plugin_mod.trim_contexts_by_ebbinghaus_days(
+                    ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=0,
+                    now=datetime(2026, 12, 1, 9, 5), archive=make_archive(),
+                )
+            self.assertEqual(ctx, snapshot)
+
+            # image_trim
+            ctx_img = [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "[Image from tool 'draw', path='/img/a.png']"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 64}},
+                ]},
+            ]
+            snapshot_img = copy.deepcopy(ctx_img)
+            with self.assertRaises(plugin_mod.ArchiveError):
+                plugin_mod.trim_base64_images(
+                    ctx_img, keep_recent=0, placeholder_mode="path",
+                    archive=make_archive(),
+                )
+            self.assertEqual(ctx_img, snapshot_img)
+
+            # think_trim / latest assistant think
+            ctx_think = [
+                {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+            ]
+            snapshot_think = copy.deepcopy(ctx_think)
+            with self.assertRaises(plugin_mod.ArchiveError):
+                plugin_mod.trim_old_thinking(ctx_think, archive=make_archive())
+            self.assertEqual(ctx_think, snapshot_think)
+            with self.assertRaises(plugin_mod.ArchiveError):
+                plugin_mod.trim_latest_assistant_thinking(ctx_think, archive=make_archive())
+            self.assertEqual(ctx_think, snapshot_think)
+
+            # tool_trim
+            ctx_tool = [{"role": "tool", "content": "X" * 400}]
+            snapshot_tool = copy.deepcopy(ctx_tool)
+            with self.assertRaises(plugin_mod.ArchiveError):
+                plugin_mod.trim_old_tool_results(
+                    ctx_tool, max_chars=100, archive=make_archive()
+                )
+            self.assertEqual(ctx_tool, snapshot_tool)
+
+    def test_35_archive_failure_hook_skips_trims_without_raising(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = Path(tmp) / "blocked"
+            blocked.write_text("file-not-dir", encoding="utf-8")
+            now = plugin_mod.resolve_now()
+            old_dt = (now - timedelta(days=4)).strftime("%Y-%m-%d %H:%M:%S")
+            yest_dt = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+            today_dt = now.strftime("%Y-%m-%d %H:%M:%S")
+            ctx = [
+                _user_msg("ancient", old_dt),
+                _asst_msg("old-r"),
+                _user_msg("yesterday", yest_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+                {"role": "tool", "content": "X" * 400},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "[Image from tool 'draw', path='/img/x.png']"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 200}},
+                    ],
+                },
+                _asst_msg("done"),
+                _user_msg("today", today_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "today-think"}]},
+            ]
+            snapshot = copy.deepcopy(ctx)
+            plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+                "enable_trim_archive": True,
+                "archive_dir": str(blocked),
+                "enable_day_trim": True, "keep_days": 3, "day_cutoff_hour": 4,
+                "min_keep_turns": 0, "enable_image_trim": True,
+                "keep_recent_images": 0, "enable_think_trim": True,
+                "enable_tool_trim": True, "trim_only_on_day_change": True,
+                "max_tool_result_chars": 100,
+            })
+            req = SimpleNamespace(contexts=ctx, conversation=SimpleNamespace(cid="cid"))
+            event = SimpleNamespace(unified_msg_origin="private:archive-fail")
+            asyncio.run(plugin.on_llm_request(event, req))
+            # 任一归档失败都不得裁剪，也不得抛到外层
+            self.assertEqual(ctx, snapshot)
+            # 归档失败不标记跨日门控，后续请求仍可重试
+            self.assertEqual(plugin._day_scoped_trim_done, {})
+
+    def test_36_hook_archive_records_day_image_think_and_tool_trims(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            now = plugin_mod.resolve_now()
+            old_dt = (now - timedelta(days=4)).strftime("%Y-%m-%d %H:%M:%S")
+            yest_dt = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+            today_dt = now.strftime("%Y-%m-%d %H:%M:%S")
+            raw_img = b"\x89PNG\r\nfake-image-for-hook"
+            img_url = _png_b64_url(raw_img)
+            ctx = [
+                _user_msg("ancient", old_dt),
+                _asst_msg("old-r"),
+                _user_msg("yesterday", yest_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "old-think-draft"}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "T" * 400},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "[Image from tool 'draw', path='/img/y.png']"},
+                        {"type": "image_url", "image_url": {"url": img_url}},
+                    ],
+                },
+                _asst_msg("done"),
+                _user_msg("today", today_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "today-think"}]},
+            ]
+            plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+                "enable_trim_archive": True,
+                "archive_dir": tmp,
+                "enable_day_trim": True, "keep_days": 3, "day_cutoff_hour": 4,
+                "min_keep_turns": 0, "enable_image_trim": True,
+                "keep_recent_images": 0, "image_placeholder_mode": "path",
+                "enable_think_trim": True, "enable_tool_trim": True,
+                "trim_only_on_day_change": True, "max_tool_result_chars": 100,
+            })
+            req = SimpleNamespace(contexts=ctx, conversation=SimpleNamespace(cid="cid-hook"))
+            event = SimpleNamespace(unified_msg_origin="private:hook")
+            asyncio.run(plugin.on_llm_request(event, req))
+
+            # 裁剪本身照常生效（跨日删 2 条后，剩余 7 条）
+            self.assertEqual(len(ctx), 7)
+            self.assertEqual(ctx[0]["content"][0]["text"], "yesterday")
+            self.assertEqual(ctx[1]["content"][0]["think"], "")
+            self.assertIn("历史工具回执已精简", ctx[2]["content"])
+            self.assertEqual(ctx[3]["content"][1]["type"], "text")
+            self.assertEqual(ctx[3]["content"][1]["text"], "[图片已存档: /img/y.png]")
+            self.assertEqual(ctx[6]["content"][0]["think"], "today-think")
+
+            logical_day = plugin_mod.logical_date(now, 4).isoformat()
+            jsonl_path = Path(tmp) / f"{logical_day}.jsonl"
+            rows = [
+                json.loads(line)
+                for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            by_reason: dict[str, list[dict]] = {}
+            for row in rows:
+                by_reason.setdefault(row["reason"], []).append(row)
+            self.assertEqual(len(by_reason.get("day_trim", [])), 2)
+            self.assertEqual(len(by_reason.get("image_trim", [])), 1)
+            self.assertEqual(len(by_reason.get("think_trim", [])), 1)
+            self.assertEqual(len(by_reason.get("tool_trim", [])), 1)
+            for row in rows:
+                self.assertEqual(row["logical_date"], logical_day)
+                self.assertEqual(
+                    row["scope"],
+                    {"umo": "private:hook", "conversation_id": "cid-hook"},
+                )
+
+            # 归档记录的是裁剪前原文（图片已解码入 images/ 并替换为相对路径）
+            img_row = by_reason["image_trim"][0]
+            img_sha = hashlib.sha256(raw_img).hexdigest()
+            rel_path = f"images/{img_sha}.png"
+            self.assertEqual(img_row["message"]["content"][1]["image_url"]["url"], rel_path)
+            self.assertEqual(len(img_row["images"]), 1)
+            self.assertEqual(img_row["images"][0]["sha256"], img_sha)
+            self.assertEqual(img_row["images"][0]["path"], rel_path)
+            self.assertEqual((Path(tmp) / "images" / f"{img_sha}.png").read_bytes(), raw_img)
+            think_row = by_reason["think_trim"][0]
+            self.assertEqual(think_row["message"]["content"][0]["think"], "old-think-draft")
+            tool_row = by_reason["tool_trim"][0]
+            self.assertEqual(tool_row["message"]["content"], "T" * 400)
+            day_rows = by_reason["day_trim"]
+            self.assertEqual({r["message"]["role"] for r in day_rows}, {"user", "assistant"})
+
+    def test_37_trim_archive_config_defaults_and_schema(self) -> None:
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={})
+        settings = plugin._read_settings()
+        self.assertFalse(settings["enable_trim_archive"])
+        self.assertEqual(settings["archive_dir"], "")
+        self.assertTrue(settings["archive_images"])
+        self.assertEqual(settings["archive_keep_days"], 0)
+        # 既有默认值未被 0.3.2 改动
+        self.assertEqual(settings["keep_days"], 3)
+        self.assertEqual(settings["day_cutoff_hour"], 4)
+        self.assertEqual(settings["min_keep_turns"], 40)
+        self.assertTrue(settings["enable_tool_trim"])
+        self.assertTrue(settings["enable_image_trim"])
+
+        plugin.config.update({
+            "enable_trim_archive": "true",
+            "archive_dir": "  /tmp/arch  ",
+            "archive_images": "false",
+            "archive_keep_days": 99999,
+        })
+        updated = plugin._read_settings()
+        self.assertTrue(updated["enable_trim_archive"])
+        self.assertEqual(updated["archive_dir"], "/tmp/arch")
+        self.assertFalse(updated["archive_images"])
+        self.assertEqual(updated["archive_keep_days"], 3650)
+
+        schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        for key in ("enable_trim_archive", "archive_dir", "archive_images", "archive_keep_days"):
+            self.assertIn(key, schema)
+        self.assertIs(schema["enable_trim_archive"]["default"], False)
+        self.assertEqual(schema["archive_dir"]["default"], "")
+        self.assertIs(schema["archive_images"]["default"], True)
+        self.assertEqual(schema["archive_keep_days"]["default"], 0)
+
+    def test_38_archive_enabled_with_think_trim_off_still_trims_day_image_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            now = plugin_mod.resolve_now()
+            old_dt = (now - timedelta(days=4)).strftime("%Y-%m-%d %H:%M:%S")
+            yest_dt = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+            today_dt = now.strftime("%Y-%m-%d %H:%M:%S")
+            ctx = [
+                _user_msg("ancient", old_dt),
+                _asst_msg("old-r"),
+                _user_msg("yesterday", yest_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "old-think-keep"}]},
+                {"role": "tool", "content": "T" * 400},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "[Image from tool 'draw', path='/img/z.png']"},
+                        {"type": "image_url", "image_url": {"url": _png_b64_url(b"z-img")}},
+                    ],
+                },
+                _asst_msg("done"),
+                _user_msg("today", today_dt),
+            ]
+            plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+                "enable_trim_archive": True, "archive_dir": tmp,
+                "enable_day_trim": True, "keep_days": 3, "day_cutoff_hour": 4,
+                "min_keep_turns": 0, "enable_image_trim": True,
+                "keep_recent_images": 0, "enable_think_trim": False,
+                "enable_tool_trim": True, "trim_only_on_day_change": True,
+                "max_tool_result_chars": 100,
+            })
+            req = SimpleNamespace(contexts=ctx, conversation=SimpleNamespace(cid="cid-off"))
+            event = SimpleNamespace(unified_msg_origin="private:off")
+            asyncio.run(plugin.on_llm_request(event, req))
+            self.assertEqual(ctx[0]["content"][0]["text"], "yesterday")
+            self.assertEqual(ctx[1]["content"][0]["think"], "old-think-keep")
+            self.assertIn("历史工具回执已精简", ctx[2]["content"])
+            self.assertEqual(ctx[3]["content"][1]["type"], "text")
+            logical_day = plugin_mod.logical_date(now, 4).isoformat()
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / f"{logical_day}.jsonl")
+                .read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            reasons = {row["reason"] for row in rows}
+            self.assertEqual(reasons, {"day_trim", "image_trim", "tool_trim"})
+            # 关闭思考裁剪时最终 think 也不清理
+            run_context = SimpleNamespace(messages=[
+                {"role": "assistant", "content": [{"type": "think", "think": "final-keep"}]}
+            ])
+            asyncio.run(plugin.on_agent_done(None, run_context, SimpleNamespace(role="assistant")))
+            self.assertEqual(run_context.messages[0]["content"][0]["think"], "final-keep")
+
+    def test_39_agent_done_archives_final_think_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+                "enable_think_trim": True, "trim_only_on_day_change": True,
+                "enable_trim_archive": True, "archive_dir": tmp,
+            })
+            final = {"role": "assistant", "content": [{"type": "think", "think": "final-draft"}]}
+            run_context = SimpleNamespace(messages=[final])
+            asyncio.run(plugin.on_agent_done(
+                SimpleNamespace(unified_msg_origin="private:done"),
+                run_context, SimpleNamespace(role="assistant"),
+            ))
+            self.assertEqual(final["content"][0]["think"], "")
+            logical_day = plugin_mod.logical_date(plugin_mod.resolve_now(), 4).isoformat()
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / f"{logical_day}.jsonl")
+                .read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["reason"], "final_think")
+            self.assertEqual(rows[0]["scope"]["umo"], "private:done")
+            self.assertEqual(rows[0]["message"]["content"][0]["think"], "final-draft")
+
+            # 归档失败：跳过清空、不抛异常
+            blocked = Path(tmp) / "blocked"
+            blocked.write_text("x", encoding="utf-8")
+            plugin.config["archive_dir"] = str(blocked)
+            final2 = {"role": "assistant", "content": [{"type": "think", "think": "keep-draft"}]}
+            run2 = SimpleNamespace(messages=[final2])
+            asyncio.run(plugin.on_agent_done(
+                SimpleNamespace(unified_msg_origin="private:done"),
+                run2, SimpleNamespace(role="assistant"),
+            ))
+            self.assertEqual(final2["content"][0]["think"], "keep-draft")
 
 
 if __name__ == "__main__":
