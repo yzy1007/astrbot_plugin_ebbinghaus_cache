@@ -9,30 +9,38 @@
     "description": "短期清晰记忆保留天数",
     "type": "int",
     "default": 3,
-    "hint": "按自然天计（含当天）。默认 3 天对应艾宾浩斯遗忘曲线拐点，实际保留约 2~3 天完整对话。"
+    "min": 1,
+    "max": 30,
+    "hint": "按逻辑自然天计（含当天，范围 1~30）。默认 3 天对应艾宾浩斯遗忘曲线拐点，实际保留约 2~3 天完整对话。"
   },
   "day_cutoff_hour": {
     "description": "每日切日时刻（0~23 点）",
     "type": "int",
     "default": 4,
+    "min": 0,
+    "max": 23,
     "hint": "默认凌晨 4 点切日，模拟睡眠巩固记忆；熬夜聊天不会在零点突然打断缓存。"
   },
   "min_keep_turns": {
-    "description": "最低保底保留轮数",
+    "description": "最低保底保留轮数（按真实用户轮计）",
     "type": "int",
     "default": 40,
-    "hint": "防止连续几天没聊天时上下文变成空白；设为 0 则不保底。"
+    "min": 0,
+    "max": 500,
+    "hint": "按带时间戳的真实用户发言轮数计数（续写/系统注入消息不算轮），防止连续几天没聊天时上下文变成空白；设为 0 则不保底。"
   },
   "enable_image_trim": {
     "description": "启用历史图片 base64 瘦身",
     "type": "bool",
     "default": true,
-    "hint": "把历史消息中除最近几张外的 base64 原图降级为简短文字说明，降低输入 token 与请求体积。"
+    "hint": "把历史消息中除最近几张外的 base64 原图降级为简短文字说明，降低输入 token 与请求体积；_no_save 保护区与 part 不做改动。"
   },
   "keep_recent_images": {
     "description": "保留最近几张历史图片原图",
     "type": "int",
     "default": 1,
+    "min": 0,
+    "max": 20,
     "hint": "设为 1 保留最近 1 张原图；设为 0 则所有历史图片都在下一轮降级为文字。"
   },
   "image_placeholder_mode": {
@@ -44,31 +52,33 @@
       "保留文件路径 ([图片已存档: 路径])",
       "固定占位 ([图片])"
     ],
-    "hint": "推荐保持 path，原图仍可通过路径供改图/识图工具引用，且落库后不会破坏缓存。"
+    "hint": "推荐保持 path，占位保留路径便于改图/识图工具引用；_no_save 保护区不改动。降级后原图 base64 不再留在有效历史里，需要保留原图请开启裁剪前归档。"
   },
   "enable_think_trim": {
-    "description": "启用历史思考草稿瘦身（推荐）",
+    "description": "启用思考草稿瘦身（落库前清最终思考 + 跨日清旧思考）",
     "type": "bool",
     "default": true,
-    "hint": "清空旧轮次中的内部思考过程，保留空字段兼容推理模型；最终思考在落库前清理，其余旧思考默认跨日集中清理，以减少前缀扰动。"
+    "hint": "开启后：最终回复的未加密思考在落库前清空；其余旧轮次的思考在跨逻辑日时集中清空，保留空字段兼容推理模型。开启裁剪前归档时归档保留原文；加密签名思考与 _no_save 保护区不会被改动。"
   },
   "enable_tool_trim": {
-    "description": "启用历史超长工具回执精简（推荐）",
+    "description": "启用历史工具回执语义精简（推荐）",
     "type": "bool",
     "default": true,
-    "hint": "把旧轮次中超过字数上限的工具原始回执精简为简短摘要；JSON 回执仍保持合法格式，默认跨日集中清理，以减少前缀扰动。"
+    "hint": "把旧轮次中超过字符预算的 tool 回执压缩为语义摘要：保留 state/effect/status/status_summary/reason/error/result/prompt_text 等关键字段，剔除 UI 树/大 payload 等噪声，JSON 仍保持合法紧凑格式并附 _orig_chars；默认跨日集中清理，以减少前缀扰动。"
   },
   "trim_only_on_day_change": {
-    "description": "只在跨日时清理旧思考与工具回执（推荐）",
+    "description": "旧思考与工具回执只在跨日时清理（推荐）",
     "type": "bool",
     "default": true,
-    "hint": "最终回复的思考在落库前清空；其余旧思考与工具回执在跨日时集中处理，白天不改旧历史。关闭可恢复 0.3.0 的每轮全量扫描。"
+    "hint": "旧思考与工具回执只在跨逻辑日时集中清理，白天不改旧历史；最终回复的思考是否在落库前清空由 enable_think_trim 控制，不受本项影响。关闭后每轮请求都会扫描全部历史（AstrBot 4.30.5 会把修改持久化，可能逐轮改写已缓存前缀，不推荐）。"
   },
   "max_tool_result_chars": {
-    "description": "历史工具回执保留字符上限",
+    "description": "历史工具回执保留字符上限（未列名工具的兜底预算）",
     "type": "int",
-    "default": 300,
-    "hint": "仅对已结束轮次的 tool 消息生效，超出此字符数时自动精简（范围 100~4000，默认 300）。"
+    "default": 600,
+    "min": 100,
+    "max": 4000,
+    "hint": "仅对已结束轮次的 tool 消息生效；phone_step 固定 800、image_edit/image_generate 固定 400、watch_video/bili 等长文本固定 800，其余工具使用本项（默认 600，范围 100~4000）。"
   },
   "enable_trim_archive": {
     "description": "启用裁剪前归档（只增不减，fail-closed）",
@@ -92,6 +102,8 @@
     "description": "归档保留天数（0 表示永久保留）",
     "type": "int",
     "default": 0,
+    "min": 0,
+    "max": 3650,
     "hint": "0 为永久不清理；大于 0 时在写归档时顺带清理早于该天数的 JSONL 文件与不再被任何归档引用的图片（范围 0~3650）。"
   }
 }

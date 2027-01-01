@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Unit tests for astrbot_plugin_ebbinghaus_cache."""
 from __future__ import annotations
+import os
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import asyncio
 import base64
@@ -9,10 +11,12 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sys
-import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
+import uuid
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR) not in sys.path:
@@ -67,6 +71,67 @@ def _begin_dialog_msgs(pairs: int = 18) -> list[dict]:
 
 def _png_b64_url(raw: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+
+
+@contextmanager
+def _temp_dir():
+    """测试专用临时目录：不用 tempfile.mkdtemp 的 0o700（受限沙箱下无法写入/清理）。"""
+    import tempfile
+    base = Path(os.environ.get("EB_TEST_TMP") or tempfile.gettempdir()) / "eb_test_tmp"
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / ("case_" + uuid.uuid4().hex[:12])
+    path.mkdir()
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _phone_receipt(with_tail: bool = True) -> str:
+    nodes = chr(10).join(
+        f"[{i}] {'可点' if i % 2 == 0 else '只读'} '节点{i}' 中心=({i}, {i * 2}) 包=mobileqq"
+        for i in range(1, 31)
+    )
+    prompt = (
+        "屏幕 720x1612，第 2 步，截图摘要 abcdef123456。" + chr(10)
+        + "已附上截图：红色网格每 100px 一条；绿框为可点节点，框内 [n] 是节点序号。" + chr(10)
+        + nodes
+    )
+    obj = {
+        "action": "tap",
+        "detail": "点击 (360,501)",
+        "effect": "committed",
+        "state": "succeeded",
+        "observation": {
+            "height": 1612,
+            "width": 720,
+            "observed": True,
+            "prompt_text": prompt,
+            "screen_changed": True,
+            "screenshot_attached": True,
+            "stable": True,
+            "step": 2,
+            "ui_dump_degraded": False,
+            "elements": [{"x": 1}],
+        },
+        "elements": ["noise"],
+        "nodes": ["noise"],
+        "ui_tree": {"noise": True},
+        "tree": ["noise"],
+        "raw": "noise",
+        "_images": ["base64..."],
+        "screenshot_base64": "AAAA",
+    }
+    text = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+    if with_tail:
+        path = "/tmp/tool_images/call_1.png"
+        text += (
+            chr(10) * 2
+            + f"Image returned and cached at path='{path}'. Review the image below. "
+            + "Use send_message_to_user to send it to the user if satisfied, "
+            + f"with type='image' and path='{path}'."
+        )
+    return text
 
 
 class DummyPart:
@@ -388,15 +453,19 @@ class TestEbbinghausCache(unittest.TestCase):
         self.assertEqual(trimmed, 2)
         self.assertGreater(saved, 2000)
 
-        # JSON tool result stays valid compact JSON
+        # JSON tool result stays valid compact JSON with semantic fields
         parsed = _json.loads(ctx[0]["content"])
         self.assertEqual(parsed["_trimmed_by"], "ebbinghaus_cache")
-        self.assertEqual(parsed["orig_chars"], len(big_json))
-        self.assertIn("committed", parsed["preview"])
+        self.assertEqual(parsed["_orig_chars"], len(big_json))
+        self.assertEqual(parsed["effect"], "committed")
+        self.assertNotIn("preview", parsed)
+        self.assertLessEqual(len(ctx[0]["content"]), 200)
 
-        # Plain text tool result truncated with marker
+        # Plain text tool result truncated with marker, strictly bounded
         self.assertIn("[历史工具回执已精简", ctx[1]["content"])
+        self.assertLessEqual(len(ctx[1]["content"]), 200)
         self.assertLess(len(ctx[1]["content"]), len(big_plain))
+        self.assertTrue(ctx[1]["content"].startswith("RESULT_LINE"))
 
         # Short tool result & user message untouched
         self.assertEqual(ctx[2]["content"], short_json)
@@ -482,11 +551,11 @@ class TestEbbinghausCache(unittest.TestCase):
         self.assertEqual(latest["content"][0]["think"], "")
         self.assertEqual(old["content"][0]["think"], "old-think")
 
-    def test_19_legacy_switch_restores_whole_history_request_trim(self) -> None:
+    def test_19_agent_done_is_decoupled_and_legacy_switch_trims_whole_history(self) -> None:
         ctx = [
             {"role": "assistant", "content": [{"type": "think", "think": "old"}]},
-            {"role": "assistant", "content": [{"type": "think", "think": "latest"}]},
             {"role": "tool", "content": "X" * 400},
+            {"role": "assistant", "content": [{"type": "think", "think": "latest"}]},
         ]
         plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
             "enable_day_trim": False, "enable_image_trim": False,
@@ -495,11 +564,16 @@ class TestEbbinghausCache(unittest.TestCase):
         })
         run_context = SimpleNamespace(messages=ctx)
         asyncio.run(plugin.on_agent_done(None, run_context, SimpleNamespace(role="assistant")))
-        self.assertEqual(ctx[1]["content"][0]["think"], "latest")
+        # enable_think_trim 与 trim_only_on_day_change 解耦：关闭跨日清理时，
+        # on_agent_done 仍然只清刚结束的最终 assistant（不碰更早的 old）。
+        self.assertEqual(ctx[2]["content"][0]["think"], "")
+        self.assertEqual(ctx[0]["content"][0]["think"], "old")
+        self.assertEqual(ctx[1]["content"], "X" * 400)
         asyncio.run(plugin.on_llm_request(
             SimpleNamespace(unified_msg_origin=None), SimpleNamespace(contexts=ctx)))
-        self.assertEqual([m["content"][0]["think"] for m in ctx[:2]], ["", ""])
-        self.assertIn("历史工具回执已精简", ctx[2]["content"])
+        self.assertEqual(ctx[0]["content"][0]["think"], "")
+        self.assertEqual(ctx[2]["content"][0]["think"], "")
+        self.assertIn("历史工具回执已精简", ctx[1]["content"])
 
     def test_20_day_scoped_trim_defaults_on_and_legacy_mode_is_available(self) -> None:
         plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={})
@@ -739,7 +813,7 @@ class TestEbbinghausCache(unittest.TestCase):
         self.assertEqual(ctx_mixed[6]["content"][0]["text"], "dec01")
 
     def test_32_trim_archive_capture_writes_jsonl_images_and_dedupes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             archive = plugin_mod.TrimArchive(
                 archive_dir=tmp,
                 images=True,
@@ -819,7 +893,7 @@ class TestEbbinghausCache(unittest.TestCase):
             ).hexdigest())
 
     def test_33_trim_archive_images_disabled_keep_days_and_message_objects(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             raw_img = b"\xff\xd8fake-jpeg"
             img_url = "data:image/jpeg;base64," + base64.b64encode(raw_img).decode("ascii")
             msg = {
@@ -899,7 +973,7 @@ class TestEbbinghausCache(unittest.TestCase):
             self.assertTrue((kd_dir / "images" / keep_img_name).exists())
 
     def test_34_archive_failure_is_fail_closed_in_trim_functions(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             blocked = Path(tmp) / "blocked"
             blocked.write_text("not a directory", encoding="utf-8")
 
@@ -961,7 +1035,7 @@ class TestEbbinghausCache(unittest.TestCase):
             self.assertEqual(ctx_tool, snapshot_tool)
 
     def test_35_archive_failure_hook_skips_trims_without_raising(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             blocked = Path(tmp) / "blocked"
             blocked.write_text("file-not-dir", encoding="utf-8")
             now = plugin_mod.resolve_now()
@@ -1004,7 +1078,7 @@ class TestEbbinghausCache(unittest.TestCase):
             self.assertEqual(plugin._day_scoped_trim_done, {})
 
     def test_36_hook_archive_records_day_image_think_and_tool_trims(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             now = plugin_mod.resolve_now()
             old_dt = (now - timedelta(days=4)).strftime("%Y-%m-%d %H:%M:%S")
             yest_dt = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1100,6 +1174,7 @@ class TestEbbinghausCache(unittest.TestCase):
         self.assertEqual(settings["min_keep_turns"], 40)
         self.assertTrue(settings["enable_tool_trim"])
         self.assertTrue(settings["enable_image_trim"])
+        self.assertEqual(settings["max_tool_result_chars"], 600)
 
         plugin.config.update({
             "enable_trim_archive": "true",
@@ -1123,7 +1198,7 @@ class TestEbbinghausCache(unittest.TestCase):
         self.assertEqual(schema["archive_keep_days"]["default"], 0)
 
     def test_38_archive_enabled_with_think_trim_off_still_trims_day_image_tool(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             now = plugin_mod.resolve_now()
             old_dt = (now - timedelta(days=4)).strftime("%Y-%m-%d %H:%M:%S")
             yest_dt = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1176,7 +1251,7 @@ class TestEbbinghausCache(unittest.TestCase):
             self.assertEqual(run_context.messages[0]["content"][0]["think"], "final-keep")
 
     def test_39_agent_done_archives_final_think_and_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temp_dir() as tmp:
             plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
                 "enable_think_trim": True, "trim_only_on_day_change": True,
                 "enable_trim_archive": True, "archive_dir": tmp,
@@ -1211,6 +1286,825 @@ class TestEbbinghausCache(unittest.TestCase):
                 run2, SimpleNamespace(role="assistant"),
             ))
             self.assertEqual(final2["content"][0]["think"], "keep-draft")
+
+
+    def test_40_semantic_json_compaction_keeps_state_effect_and_is_valid_json(self) -> None:
+        raw = _phone_receipt(with_tail=False)
+        out, saved = plugin_mod.smart_compact_tool_text(raw, 800, "demo_phone_step")
+        self.assertGreater(saved, 0)
+        self.assertLessEqual(len(out), 800)
+        self.assertEqual(
+            json.dumps(json.loads(out), ensure_ascii=False, separators=(",", ":")), out
+        )
+        obj = json.loads(out)
+        self.assertEqual(obj["state"], "succeeded")
+        self.assertEqual(obj["effect"], "committed")
+        self.assertEqual(obj["action"], "tap")
+        self.assertIn("点击 (360,501)", obj["detail"])
+        self.assertEqual(obj["_trimmed_by"], "ebbinghaus_cache")
+        self.assertEqual(obj["_orig_chars"], len(raw))
+        self.assertIn("prompt_text", obj["observation"])
+        for noise in ("elements", "nodes", "ui_tree", "tree", "raw", "_images",
+                      "screenshot_base64"):
+            self.assertNotIn(noise, obj)
+            self.assertNotIn('"' + noise + '"', out)
+        self.assertNotIn("elements", obj["observation"])
+        # 幂等：二次进入直接返回原文并 saved=0；同输入输出确定
+        self.assertEqual(
+            plugin_mod.smart_compact_tool_text(out, 800, "demo_phone_step"), (out, 0)
+        )
+        out_again, _ = plugin_mod.smart_compact_tool_text(raw, 800, "demo_phone_step")
+        self.assertEqual(out, out_again)
+        # 低于预算的原文不动
+        self.assertEqual(plugin_mod.smart_compact_tool_text('{"ok":true}', 100), ('{"ok":true}', 0))
+
+    def test_41_semantic_wrappers_fenced_embedded_and_tiny_fallback(self) -> None:
+        nl = chr(10)
+        fenced = (
+            "结果如下：" + nl + "```json" + nl
+            + json.dumps({"state": "failed", "reason": "连接超时", "error": "timeout",
+                          "payload": {"raw": "X" * 1000}}, ensure_ascii=False)
+            + nl + "```" + nl + "请稍后再试。"
+        )
+        out, saved = plugin_mod.smart_compact_tool_text(fenced, 400)
+        self.assertGreater(saved, 0)
+        self.assertLessEqual(len(out), 400)
+        obj = json.loads(out)
+        self.assertEqual(obj["state"], "failed")
+        self.assertEqual(obj["reason"], "连接超时")
+        self.assertEqual(obj["error"], "timeout")
+        self.assertNotIn("payload", obj)
+        self.assertIn("_prefix", obj)
+        self.assertIn("_suffix", obj)
+        self.assertFalse(out.lstrip().startswith("```"))
+
+        embedded = (
+            "MineAstr AI 陪伴会话：" + nl
+            + '{"ok": false, "error": "当前没有已连接的 Minecraft 服务器", "debug": "' + "x" * 600 + '"}'
+            + nl + "（系统提示：请检查连接）"
+        )
+        out2, saved2 = plugin_mod.smart_compact_tool_text(embedded, 200)
+        self.assertGreater(saved2, 0)
+        self.assertLessEqual(len(out2), 200)
+        obj2 = json.loads(out2)
+        self.assertFalse(obj2["ok"])
+        self.assertEqual(obj2["error"], "当前没有已连接的 Minecraft 服务器")
+        self.assertEqual(obj2["_orig_chars"], len(embedded))
+        self.assertNotIn("debug", obj2)
+
+        # 极小预算降级为纯文本标记（合法缩减，不切断结构）
+        tiny, _ = plugin_mod.smart_compact_tool_text(_phone_receipt(with_tail=False), 40)
+        self.assertLessEqual(len(tiny), 40)
+        self.assertIn(plugin_mod._TOOL_TRIM_MARKER, tiny)
+        self.assertFalse(tiny.startswith("{"))
+        self.assertEqual(plugin_mod.smart_compact_tool_text(tiny, 40), (tiny, 0))
+
+    def test_42_tool_budget_tiers_and_tool_call_id_lookup(self) -> None:
+        self.assertEqual(plugin_mod.tool_result_budget("demo_phone_step", 600), 800)
+        self.assertEqual(plugin_mod.tool_result_budget("phone.step", 600), 800)
+        self.assertEqual(plugin_mod.tool_result_budget("demo_image_edit", 600), 400)
+        self.assertEqual(plugin_mod.tool_result_budget("demo_image_generate", 600), 400)
+        self.assertEqual(plugin_mod.tool_result_budget("watch_video", 600), 800)
+        self.assertEqual(plugin_mod.tool_result_budget("bili_parse_video", 600), 800)
+        self.assertEqual(plugin_mod.tool_result_budget("some_other_tool", 600), 600)
+        self.assertEqual(plugin_mod.tool_result_budget("some_other_tool", 300), 300)
+        self.assertEqual(plugin_mod.tool_result_budget("some_other_tool", 50), 100)
+        self.assertEqual(plugin_mod.tool_result_budget(None, 600), 600)
+
+        phone_raw = _phone_receipt(with_tail=False)
+        image_raw = json.dumps({
+            "state": "succeeded", "effect": "committed", "ok": True,
+            "status_summary": "图片已投递，不要重复调用。",
+            "artifact_ids": ["imgart_x"],
+            "invocation_id": "native-tool-" + "a" * 60,
+            "receipt_ref": "imgreceipt_" + "b" * 30,
+            "payload": {"native": {"artifacts": [{"artifact_id": "imgart_x"}],
+                                   "result": {"delivered": True}}, "raw": "Z" * 1500},
+        }, ensure_ascii=False)
+        long_lines = ["watch_video 普通行 " + str(i) + "：" + "内容" * 30 for i in range(60)]
+        for i in (5, 15, 25, 35, 45, 55):
+            long_lines[i] = f"关键结果行 {i}：状态 state=failed，原因=第{i}段失败，请重试"
+        long_text = chr(10).join(long_lines)
+        other_raw = json.dumps({
+            "state": "succeeded",
+            "status_summary": "S" * 200,
+            "reason": "R" * 200,
+            "result": {"summary": "U" * 200, "detail": "D" * 200},
+        }, ensure_ascii=False)
+        contexts = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+             "tool_calls": [
+                 {"id": "c_phone", "function": {"name": "demo_phone_step", "arguments": "{}"}},
+                 {"id": "c_img", "function": {"name": "demo_image_edit", "arguments": "{}"}},
+             ]},
+            {"role": "tool", "tool_call_id": "c_phone", "content": phone_raw},
+            {"role": "tool", "tool_call_id": "c_img", "content": image_raw},
+            {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+             "tool_calls": [
+                 {"id": "c_watch", "function": {"name": "watch_video", "arguments": "{}"}},
+                 {"id": "c_other", "function": {"name": "some_other_tool", "arguments": "{}"}},
+             ]},
+            {"role": "tool", "tool_call_id": "c_watch", "content": long_text},
+            {"role": "tool", "tool_call_id": "c_other", "content": other_raw},
+        ]
+        trimmed, saved = plugin_mod.trim_old_tool_results(contexts, max_chars=600)
+        self.assertEqual(trimmed, 4)
+        self.assertGreater(saved, 0)
+        self.assertLessEqual(len(contexts[2]["content"]), 800)
+        self.assertGreater(len(contexts[2]["content"]), 400)  # phone 档 800 而非 400/600
+        self.assertLessEqual(len(contexts[3]["content"]), 400)
+        self.assertLessEqual(len(contexts[5]["content"]), 800)
+        self.assertGreater(len(contexts[5]["content"]), 400)  # 长文本 800 档
+        self.assertIn("关键结果行 55", contexts[5]["content"])
+        self.assertLessEqual(len(contexts[6]["content"]), 600)
+        self.assertGreater(len(contexts[6]["content"]), 400)  # 其余回退配置 600
+        img_obj = json.loads(contexts[3]["content"])
+        self.assertEqual(img_obj["state"], "succeeded")
+        self.assertEqual(img_obj["_orig_chars"], len(image_raw))
+        self.assertNotIn("payload", img_obj)
+        self.assertNotIn("invocation_id", img_obj)
+        self.assertIn("status_summary", img_obj)
+        self.assertEqual(plugin_mod.trim_old_tool_results(contexts, max_chars=600), (0, 0))
+
+    def test_43_non_json_head_tail_key_lines_and_unicode_escape_safety(self) -> None:
+        nl = chr(10)
+        lines = ["普通日志行 " + str(i) + ": " + "内容" * 20 for i in range(1, 120)]
+        lines[60] = "结果：失败，错误原因=连接超时，state=failed"
+        raw = nl.join(lines)
+        out, saved = plugin_mod.smart_compact_tool_text(raw, 400)
+        self.assertGreater(saved, 0)
+        self.assertLessEqual(len(out), 400)
+        self.assertIn(plugin_mod._TOOL_TRIM_MARKER, out)
+        self.assertIn("结果：失败，错误原因=连接超时", out)
+        self.assertIn("普通日志行 1", out)
+        self.assertIn("普通日志行 119", out)
+        self.assertIn(nl, out)  # 真实换行，而非字面量反斜杠 n
+        self.assertNotIn(chr(92), out)
+        self.assertEqual(plugin_mod.smart_compact_tool_text(out, 400), (out, 0))
+
+        esc = chr(92) + "u4f60"
+        escaped = "A" * 50 + esc * 100 + "B" * 50
+        head = plugin_mod._safe_head(escaped, 56)
+        tail = plugin_mod._safe_tail(escaped, 56)
+        self.assertFalse(head.endswith(chr(92)))
+        self.assertFalse(tail.startswith("u4f60"))
+        for limit in (120, 180, 240):
+            bounded, _ = plugin_mod.smart_compact_tool_text(escaped, limit)
+            self.assertLessEqual(len(bounded), limit)
+            self.assertEqual(plugin_mod.smart_compact_tool_text(bounded, limit), (bounded, 0))
+
+    def test_44_content_list_tool_trim_keeps_image_parts(self) -> None:
+        raw = _phone_receipt(with_tail=False)
+        image_part = {"type": "image_url",
+                      "image_url": {"url": "data:image/png;base64," + "A" * 200}}
+        content = [
+            {"type": "text", "text": raw},
+            image_part,
+            {"type": "text", "text": "short text"},
+        ]
+        snapshot = copy.deepcopy(content)
+        new_content, saved = plugin_mod.compact_tool_content(content, 300, "demo_phone_step")
+        self.assertGreater(saved, 0)
+        self.assertIsInstance(new_content, list)
+        self.assertEqual(len(new_content), 3)
+        self.assertEqual(new_content[1], image_part)
+        self.assertEqual(new_content[2], snapshot[2])
+        self.assertLessEqual(len(new_content[0]["text"]), 300)
+        self.assertEqual(
+            json.dumps(json.loads(new_content[0]["text"]), ensure_ascii=False, separators=(",", ":")),
+            new_content[0]["text"],
+        )
+        self.assertEqual(content, snapshot)  # 不修改输入
+
+        contexts = [
+            {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+             "tool_calls": [{"id": "c_1", "function": {
+                 "name": "demo_phone_step", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c_1", "content": content},
+            {"role": "user", "content": [{"type": "text", "text": "A" * 2000}]},
+        ]
+        trimmed, saved2 = plugin_mod.trim_old_tool_results(contexts, max_chars=300)
+        self.assertEqual(trimmed, 1)
+        self.assertGreater(saved2, 0)
+        self.assertEqual(contexts[1]["content"][1]["type"], "image_url")
+        self.assertEqual(
+            contexts[1]["content"][1]["image_url"]["url"], "data:image/png;base64," + "A" * 200
+        )
+        self.assertLessEqual(len(contexts[1]["content"][0]["text"]), 800)
+        self.assertEqual(contexts[2]["content"][0]["text"], "A" * 2000)
+
+    def test_45_tool_name_lookup_uses_nearest_preceding_assistant(self) -> None:
+        contexts = [
+            {"role": "assistant", "content": [], "tool_calls": [
+                {"id": "dup", "function": {"name": "old_tool", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "dup", "content": "old result"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "content": [], "tool_calls": [
+                {"id": "dup", "function": {"name": "demo_phone_step", "arguments": "{}"}},
+                {"id": "img1", "function": {"name": "demo_image_generate", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "dup", "content": _phone_receipt(with_tail=False)},
+            {"role": "tool", "tool_call_id": "img1", "content": json.dumps(
+                {"state": "succeeded", "detail": "D" * 1500})},
+            {"role": "tool", "name": "explicit_name", "content": "E" * 900},
+        ]
+        names = plugin_mod.collect_tool_names(contexts)
+        self.assertEqual(names.get("dup"), "demo_phone_step")
+        self.assertEqual(names.get("img1"), "demo_image_generate")
+        trimmed, _saved = plugin_mod.trim_old_tool_results(contexts, max_chars=300)
+        self.assertEqual(trimmed, 3)
+        self.assertLessEqual(len(contexts[4]["content"]), 800)
+        self.assertGreater(len(contexts[4]["content"]), 400)
+        self.assertLessEqual(len(contexts[5]["content"]), 400)
+        self.assertLessEqual(len(contexts[6]["content"]), 300)
+
+    def test_46_thinking_trim_skips_no_save_messages_and_parts(self) -> None:
+        class ObjThinkPart:
+            def __init__(self, think: str) -> None:
+                self.type = "think"
+                self.think = think
+                self.encrypted = None
+
+        class ObjMsg:
+            def __init__(self, think: str) -> None:
+                self.role = "assistant"
+                self.content = [ObjThinkPart(think)]
+                self._no_save = True
+
+        protected_msg = {
+            "role": "assistant",
+            "_no_save": True,
+            "content": [{"type": "think", "think": "preset-think"}],
+            "reasoning_content": "preset-rc",
+        }
+        normal = {
+            "role": "assistant",
+            "content": [
+                {"type": "think", "think": "protected-part-think", "_no_save": True},
+                {"type": "think", "think": "plain-think"},
+            ],
+            "reasoning_content": "plain-rc",
+        }
+        obj_protected = ObjMsg("obj-preset-think")
+        ctx = [protected_msg, normal, obj_protected]
+        trimmed, saved = plugin_mod.trim_old_thinking(ctx)
+        self.assertEqual(trimmed, 1)
+        self.assertGreater(saved, 0)
+        self.assertEqual(protected_msg["content"][0]["think"], "preset-think")
+        self.assertEqual(protected_msg["reasoning_content"], "preset-rc")
+        self.assertEqual(normal["content"][0]["think"], "protected-part-think")
+        self.assertEqual(normal["content"][1]["think"], "")
+        self.assertEqual(normal["reasoning_content"], "")
+        self.assertEqual(obj_protected.content[0].think, "obj-preset-think")
+
+    def test_47_tool_trim_skips_no_save_messages_and_parts(self) -> None:
+        big = _phone_receipt(with_tail=False)
+        protected_msg = {"role": "tool", "_no_save": True, "content": big}
+        normal = {
+            "role": "tool",
+            "content": [
+                {"type": "text", "text": big, "_no_save": True},
+                {"type": "text", "text": "Z" * 2000},
+            ],
+        }
+
+        class ObjTool:
+            role = "tool"
+            content = big
+            _no_save = True
+
+        obj_protected = ObjTool()
+        ctx = [protected_msg, normal, obj_protected]
+        trimmed, saved = plugin_mod.trim_old_tool_results(ctx, max_chars=100)
+        self.assertEqual(trimmed, 1)
+        self.assertGreater(saved, 0)
+        self.assertEqual(protected_msg["content"], big)
+        self.assertEqual(normal["content"][0]["text"], big)
+        self.assertLessEqual(len(normal["content"][1]["text"]), 100)
+        self.assertEqual(obj_protected.content, big)
+
+    def test_48_image_trim_skips_no_save_messages_and_parts(self) -> None:
+        img_data = "data:image/png;base64," + "A" * 300
+        protected_msg = {
+            "role": "user", "_no_save": True,
+            "content": [
+                {"type": "text", "text": "[Image from tool 'draw', path='/img/p.png']"},
+                {"type": "image_url", "image_url": {"url": img_data}},
+            ],
+        }
+        normal = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "[Image from tool 'draw', path='/img/n.png']"},
+                {"type": "image_url", "image_url": {"url": img_data}, "_no_save": True},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "B" * 300}},
+            ],
+        }
+
+        class ObjMsg:
+            role = "user"
+            _no_save = True
+
+            def __init__(self) -> None:
+                self.content = [
+                    {"type": "text", "text": "[Image from tool 'draw', path='/img/o.png']"},
+                    {"type": "image_url",
+                     "image_url": {"url": "data:image/png;base64," + "C" * 300}},
+                ]
+
+        obj_msg = ObjMsg()
+        ctx = [protected_msg, normal, obj_msg]
+        trimmed, saved = plugin_mod.trim_base64_images(ctx, keep_recent=0, placeholder_mode="path")
+        self.assertEqual(trimmed, 1)
+        self.assertGreater(saved, 0)
+        self.assertEqual(protected_msg["content"][1]["type"], "image_url")
+        self.assertEqual(protected_msg["content"][1]["image_url"]["url"], img_data)
+        self.assertEqual(normal["content"][1]["type"], "image_url")
+        self.assertEqual(normal["content"][2]["type"], "text")
+        self.assertEqual(normal["content"][2]["text"], "[图片已存档: /img/n.png]")
+        self.assertEqual(obj_msg.content[1]["type"], "image_url")
+
+    def test_49_turn_start_predicates_exclude_non_dialog_users(self) -> None:
+        dt = "2026-12-01 08:00"
+        clean_dated = _user_msg("hello", dt)
+        self.assertTrue(plugin_mod._is_real_user_turn_start(clean_dated))
+        self.assertTrue(plugin_mod.is_clean_user_turn_start(clean_dated))
+        clean_undated = _user_msg("hello")
+        self.assertFalse(plugin_mod._is_real_user_turn_start(clean_undated))
+        self.assertTrue(plugin_mod.is_clean_user_turn_start(clean_undated))
+        variants = [
+            {"role": "user", "_turn_continuation": True,
+             "content": [{"type": "text", "text": "step budget exhausted"}]},
+            _user_msg("Stop output.", dt),
+            _user_msg("[SYSTEM NOTICE: Agent step budget exhausted] 继续", dt),
+            {"role": "user", "_no_save": True, "content": [
+                {"type": "text", "text": "preset"},
+                {"type": "text",
+                 "text": "<system_reminder>Current datetime: " + dt + "</system_reminder>"},
+            ]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "[Image from tool 'draw', path='/img/a.png']"},
+                {"type": "text",
+                 "text": "<system_reminder>Current datetime: " + dt + "</system_reminder>"},
+            ]},
+        ]
+        for msg in variants:
+            self.assertFalse(plugin_mod._is_real_user_turn_start(msg))
+            self.assertFalse(plugin_mod.is_clean_user_turn_start(msg))
+        cont_dated = {"role": "user", "_turn_continuation": True, "content": [
+            {"type": "text",
+             "text": "<system_reminder>Current datetime: " + dt + "</system_reminder>"}]}
+        self.assertFalse(plugin_mod._is_real_user_turn_start(cont_dated))
+        self.assertFalse(plugin_mod.is_clean_user_turn_start(cont_dated))
+
+    def test_50_previous_days_includes_yesterday_tail_tools_and_skips_fake_boundaries(self) -> None:
+        now = datetime(2026, 12, 1, 9, 0)
+        ctx = [
+            _user_msg("yesterday", "2026-11-30 20:00"),
+            {"role": "assistant", "content": [{"type": "text", "text": "call"}],
+             "tool_calls": [{"id": "c1", "function": {
+                 "name": "demo_phone_step", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "result-1 " + "X" * 1200},
+            {"role": "user", "_turn_continuation": True,
+             "content": [{"type": "text", "text": "继续"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "call2"}],
+             "tool_calls": [{"id": "c2", "function": {
+                 "name": "demo_phone_step", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": "result-2 " + "Y" * 1200},
+            {"role": "user", "content": [{"type": "text", "text": "Stop output."}]},
+            {"role": "user",
+             "content": [{"type": "text", "text": "[SYSTEM NOTICE: Agent step budget exhausted] ..."}]},
+            _user_msg("today", "2026-12-01 08:30"),
+            _asst_msg("today-reply"),
+        ]
+        scope = plugin_mod.previous_days_contexts(ctx, day_cutoff_hour=4, now=now)
+        self.assertEqual(scope, ctx[:8])
+        # 昨天尾部的 tool 回执/续写/系统提示全部纳入，今天第一条干净用户轮才是边界
+        self.assertTrue(any(m.get("tool_call_id") == "c2" for m in scope))
+        # 边界范围内的昨日尾部 tool 回执今天一次压干净（含续写之后的那条）
+        trimmed, saved = plugin_mod.trim_old_tool_results(scope, max_chars=100)
+        self.assertEqual(trimmed, 2)
+        self.assertGreater(saved, 0)
+        self.assertIn("历史工具回执已精简", scope[2]["content"])
+        self.assertIn("历史工具回执已精简", scope[5]["content"])
+        self.assertEqual(len(ctx[8]["content"][0]["text"]), 5)  # 今天消息未被改动
+        self.assertFalse(any(m.get("content") == [{"type": "text", "text": "call"}] for m in scope[8:]))
+        # 今天没有干净用户轮时边界取列表末尾（首次请求场景）
+        only_old = ctx[:8]
+        self.assertEqual(
+            plugin_mod.previous_days_contexts(only_old, day_cutoff_hour=4, now=now),
+            only_old,
+        )
+        # 完全没有可解析时间：None（调用方不得置 guard）
+        self.assertIsNone(
+            plugin_mod.previous_days_contexts([_user_msg("undated"), _asst_msg("r")], now=now)
+        )
+
+    def test_51_min_keep_turns_counts_real_user_turns_not_messages(self) -> None:
+        now = datetime(2026, 12, 1, 12, 0)
+        fake = [
+            {"role": "user", "_turn_continuation": True, "content": [
+                {"type": "text", "text": "续写"},
+                {"type": "text",
+                 "text": "<system_reminder>Current datetime: 2026-11-10 09:00</system_reminder>"},
+            ]}
+            for _ in range(5)
+        ]
+        ctx: list[dict] = list(fake)
+        for i in range(60):
+            ctx.append(_user_msg(f"turn-{i}", "2026-11-10 10:00"))
+            ctx.append({"role": "assistant", "content": [{"type": "text", "text": "call"}],
+                        "tool_calls": [{"id": f"c{i}", "function": {
+                            "name": "demo_phone_step", "arguments": "{}"}}]})
+            for _ in range(5):  # 每轮带 5 条工具消息（消息数远多于轮数）
+                ctx.append({"role": "tool", "tool_call_id": f"c{i}", "content": "ok"})
+            ctx.append(_asst_msg(f"ans-{i}"))
+        self.assertEqual(len(ctx), 5 + 60 * 8)
+        expected_first = copy.deepcopy(ctx[5 + 20 * 8])
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            ctx, keep_days=3, day_cutoff_hour=4, min_keep_turns=40, now=now
+        )
+        # 5 个带时间的 continuation 不算真实轮；60 轮保底 40 → 删除 5+20*8=165 条
+        self.assertEqual(dropped, 5 + 20 * 8)
+        self.assertEqual(rem, 320)
+        self.assertEqual(ctx[0], expected_first)
+        self.assertEqual(ctx[0]["content"][0]["text"], "turn-20")
+        real_starts = [m for m in ctx if plugin_mod._is_real_user_turn_start(m)]
+        self.assertEqual(len(real_starts), 40)
+        self.assertEqual(len(ctx), 40 * 8)
+        # 每轮仍是完整的 user + assistant + 5 tool + assistant，没有被切半轮
+        self.assertEqual(ctx[0]["role"], "user")
+        self.assertEqual([m["role"] for m in ctx[:8]],
+                         ["user", "assistant", "tool", "tool", "tool", "tool", "tool", "assistant"])
+        # 总真实轮数 <= min_keep_turns 时完全不切
+        small = [
+            _user_msg("only-1", "2026-11-10 10:00"),
+            {"role": "assistant", "content": [{"type": "text", "text": "call"}],
+             "tool_calls": [{"id": "x", "function": {"name": "t", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "x", "content": "ok"},
+        ]
+        snapshot = copy.deepcopy(small)
+        self.assertEqual(
+            plugin_mod.trim_contexts_by_ebbinghaus_days(
+                small, keep_days=3, day_cutoff_hour=4, min_keep_turns=1, now=now),
+            (0, 0),
+        )
+        self.assertEqual(small, snapshot)
+
+    def test_52_cut_point_never_splits_unclosed_tool_group(self) -> None:
+        now = datetime(2026, 12, 1, 12, 0)
+        abnormal = [
+            _user_msg("old", "2026-11-28 10:00"),
+            {"role": "assistant", "content": [{"type": "text", "text": "call"}],
+             "tool_calls": [{"id": "c", "function": {"name": "t", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "result"},
+            _user_msg("new", "2026-12-01 10:00"),
+        ]
+        snapshot = copy.deepcopy(abnormal)
+        dropped, rem = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            abnormal, keep_days=3, day_cutoff_hour=4, min_keep_turns=0, now=now
+        )
+        self.assertEqual((dropped, rem), (0, 0))
+        self.assertEqual(abnormal, snapshot)
+
+        normal = [
+            _user_msg("old", "2026-11-28 10:00"),
+            {"role": "assistant", "content": [{"type": "text", "text": "call"}],
+             "tool_calls": [{"id": "c", "function": {"name": "t", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "result"},
+            _asst_msg("old reply"),
+            _user_msg("new", "2026-12-01 10:00"),
+            _asst_msg("new reply"),
+        ]
+        dropped2, rem2 = plugin_mod.trim_contexts_by_ebbinghaus_days(
+            normal, keep_days=3, day_cutoff_hour=4, min_keep_turns=0, now=now
+        )
+        self.assertEqual(dropped2, 4)
+        self.assertEqual(rem2, 2)
+        self.assertEqual(normal[0]["content"][0]["text"], "new")
+        self.assertTrue(all(m.get("role") != "tool" for m in normal))
+
+    def test_53_missing_datetime_warns_once_per_session_day_and_is_fail_safe(self) -> None:
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_day_trim": True, "enable_image_trim": False,
+            "enable_think_trim": True, "enable_tool_trim": True,
+            "trim_only_on_day_change": True,
+        })
+        ctx = [
+            _user_msg("undated"),
+            {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+            {"role": "tool", "content": "X" * 400},
+        ]
+        req = SimpleNamespace(contexts=ctx)
+        event = SimpleNamespace(unified_msg_origin="private:no-dt")
+        with mock.patch.object(plugin_mod, "logger") as fake_logger:
+            asyncio.run(plugin.on_llm_request(event, req))
+            self.assertEqual(fake_logger.warning.call_count, 1)
+            warning_args = fake_logger.warning.call_args.args
+            self.assertIn("no parseable Current datetime", warning_args[0])
+            self.assertIn("private:no-dt", warning_args[1])
+            # 第二次同日请求不再重复告警
+            asyncio.run(plugin.on_llm_request(event, req))
+            self.assertEqual(fake_logger.warning.call_count, 1)
+        # 无时间：不裁剪、不置 guard
+        self.assertEqual(ctx[1]["content"][0]["think"], "old-think")
+        self.assertEqual(ctx[2]["content"], "X" * 400)
+        self.assertEqual(plugin._day_scoped_trim_done, {})
+        self.assertEqual(len(plugin._missing_dt_warned), 1)
+        # 另一个会话单独告警
+        other_ctx = [_user_msg("undated"),
+                     {"role": "assistant", "content": [{"type": "think", "think": "x"}]}]
+        with mock.patch.object(plugin_mod, "logger") as fake_logger:
+            asyncio.run(plugin.on_llm_request(
+                SimpleNamespace(unified_msg_origin="private:other"),
+                SimpleNamespace(contexts=other_ctx),
+            ))
+            self.assertEqual(fake_logger.warning.call_count, 1)
+        # 同一会话到下一个逻辑日会再次告警
+        next_day = datetime(2027, 1, 2, 12, 0)
+        with mock.patch.object(plugin_mod, "resolve_now", return_value=next_day), \
+                mock.patch.object(plugin_mod, "logger") as fake_logger:
+            asyncio.run(plugin.on_llm_request(event, req))
+            self.assertEqual(fake_logger.warning.call_count, 1)
+
+    def test_54_missing_datetime_warn_skipped_when_dated_or_trims_disabled(self) -> None:
+        now = plugin_mod.resolve_now()
+        old_dt = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_day_trim": False, "enable_image_trim": False,
+            "enable_think_trim": True, "enable_tool_trim": True,
+            "trim_only_on_day_change": True,
+        })
+        dated_ctx = [_user_msg("old", old_dt),
+                     {"role": "assistant", "content": [{"type": "think", "think": "t"}]}]
+        with mock.patch.object(plugin_mod, "logger") as fake_logger:
+            asyncio.run(plugin.on_llm_request(
+                SimpleNamespace(unified_msg_origin="private:dated"),
+                SimpleNamespace(contexts=dated_ctx),
+            ))
+            self.assertEqual(fake_logger.warning.call_count, 0)
+
+        plugin_off = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_day_trim": False, "enable_image_trim": False,
+            "enable_think_trim": False, "enable_tool_trim": False,
+        })
+        with mock.patch.object(plugin_mod, "logger") as fake_logger:
+            asyncio.run(plugin_off.on_llm_request(
+                SimpleNamespace(unified_msg_origin="private:off"),
+                SimpleNamespace(contexts=[_user_msg("undated")]),
+            ))
+            self.assertEqual(fake_logger.warning.call_count, 0)
+
+        # 只有 _no_save 人格预设（没有真实用户消息）：不告警
+        with mock.patch.object(plugin_mod, "logger") as fake_logger:
+            asyncio.run(plugin.on_llm_request(
+                SimpleNamespace(unified_msg_origin="private:preset"),
+                SimpleNamespace(contexts=_begin_dialog_msgs(2)),
+            ))
+            self.assertEqual(fake_logger.warning.call_count, 0)
+
+    def test_55_agent_done_decoupled_archive_fail_closed_and_trailing_continuation(self) -> None:
+        with _temp_dir() as tmp:
+            plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+                "enable_think_trim": True, "trim_only_on_day_change": False,
+                "enable_trim_archive": True, "archive_dir": tmp,
+            })
+            old = {"role": "assistant", "content": [{"type": "think", "think": "old"}]}
+            final = {"role": "assistant", "content": [{"type": "think", "think": "final"}]}
+            run_context = SimpleNamespace(messages=[old, final])
+            asyncio.run(plugin.on_agent_done(
+                SimpleNamespace(unified_msg_origin="private:done-flag"), run_context,
+                SimpleNamespace(role="assistant"),
+            ))
+            self.assertEqual(final["content"][0]["think"], "")
+            self.assertEqual(old["content"][0]["think"], "old")
+            logical_day = plugin_mod.logical_date(plugin_mod.resolve_now(), 4).isoformat()
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / (logical_day + ".jsonl"))
+                .read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["reason"], "final_think")
+            self.assertEqual(rows[0]["message"]["content"][0]["think"], "final")
+
+            # 归档失败：fail-closed（不清最终 think、不抛异常）
+            blocked = Path(tmp) / "blocked"
+            blocked.write_text("x", encoding="utf-8")
+            plugin.config["archive_dir"] = str(blocked)
+            final2 = {"role": "assistant", "content": [{"type": "think", "think": "keep"}]}
+            with mock.patch.object(plugin_mod, "logger") as fake_logger:
+                asyncio.run(plugin.on_agent_done(
+                    SimpleNamespace(unified_msg_origin="private:done-flag"),
+                    SimpleNamespace(messages=[final2]), SimpleNamespace(role="assistant"),
+                ))
+                self.assertGreaterEqual(fake_logger.warning.call_count, 1)
+            self.assertEqual(final2["content"][0]["think"], "keep")
+
+            # 末尾是续写 user 时 on_agent_done 不误清更早的已发送 assistant；
+            # trim_latest_assistant_thinking 本身从 reversed 找第一个 assistant，安全。
+            plugin.config["enable_trim_archive"] = False
+            earlier = {"role": "assistant", "content": [{"type": "think", "think": "earlier"}]}
+            trailing = {"role": "user", "_turn_continuation": True,
+                        "content": [{"type": "text", "text": "继续"}]}
+            asyncio.run(plugin.on_agent_done(
+                SimpleNamespace(unified_msg_origin="private:cont"),
+                SimpleNamespace(messages=[earlier, trailing]),
+                SimpleNamespace(role="assistant"),
+            ))
+            self.assertEqual(earlier["content"][0]["think"], "earlier")
+            trimmed, _ = plugin_mod.trim_latest_assistant_thinking([earlier, trailing])
+            self.assertEqual(trimmed, 1)
+            self.assertEqual(earlier["content"][0]["think"], "")
+
+    def test_56_day_trim_succeeds_while_tool_archive_fails_then_retries(self) -> None:
+        with _temp_dir() as tmp:
+            class FlakyArchive:
+                def __init__(self, wrapped) -> None:
+                    self.wrapped = wrapped
+                    self.fail_tool = True
+                    self.reasons: list[str] = []
+
+                def capture(self, message, reason):
+                    if reason == "tool_trim" and self.fail_tool:
+                        raise plugin_mod.ArchiveError("tool archive boom")
+                    self.reasons.append(reason)
+                    return self.wrapped.capture(message, reason)
+
+            now = plugin_mod.resolve_now()
+            old_dt = (now - timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S")
+            yest_dt = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+            today_dt = now.strftime("%Y-%m-%d %H:%M:%S")
+            ctx = [
+                _user_msg("ancient", old_dt),
+                _asst_msg("ancient-reply"),
+                _user_msg("yesterday", yest_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "T" * 400},
+                _asst_msg("done"),
+                _user_msg("today", today_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "today-think"}]},
+            ]
+            plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+                "enable_trim_archive": True, "archive_dir": tmp,
+                "enable_day_trim": True, "keep_days": 3, "day_cutoff_hour": 4,
+                "min_keep_turns": 0, "enable_image_trim": False,
+                "enable_think_trim": True, "enable_tool_trim": True,
+                "trim_only_on_day_change": True, "max_tool_result_chars": 100,
+            })
+            flaky = FlakyArchive(plugin._build_trim_archive(
+                plugin._read_settings(),
+                SimpleNamespace(unified_msg_origin="private:partial"),
+                plugin_mod.logical_date(now, 4),
+            ))
+            plugin._build_trim_archive = lambda *args, **kwargs: flaky  # type: ignore[assignment]
+            req = SimpleNamespace(contexts=ctx, conversation=SimpleNamespace(cid="cid-partial"))
+            event = SimpleNamespace(unified_msg_origin="private:partial")
+            asyncio.run(plugin.on_llm_request(event, req))
+            # day_trim 成功（ancient 两条已删）；旧 think 清空；tool 归档失败保持原样
+            self.assertEqual(len(ctx), 6)
+            self.assertEqual(ctx[0]["content"][0]["text"], "yesterday")
+            self.assertEqual(ctx[1]["content"][0]["think"], "")
+            self.assertEqual(ctx[2]["content"], "T" * 400)
+            self.assertEqual(ctx[5]["content"][0]["think"], "today-think")
+            self.assertEqual(plugin._day_scoped_trim_done, {})
+            self.assertIn("day_trim", flaky.reasons)
+            self.assertIn("think_trim", flaky.reasons)
+            self.assertNotIn("tool_trim", flaky.reasons)
+            logical_day = plugin_mod.logical_date(now, 4).isoformat()
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / (logical_day + ".jsonl"))
+                .read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual({row["reason"] for row in rows}, {"day_trim", "think_trim"})
+            # 归档恢复后同一逻辑日重试：tool 被压、guard 置位
+            flaky.fail_tool = False
+            asyncio.run(plugin.on_llm_request(event, req))
+            self.assertIn("历史工具回执已精简", ctx[2]["content"])
+            self.assertNotEqual(plugin._day_scoped_trim_done, {})
+            self.assertIn("tool_trim", flaky.reasons)
+
+    def test_57_schema_keys_and_defaults_match_read_settings(self) -> None:
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={})
+        settings = plugin._read_settings()
+        schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(schema), set(settings))
+        self.assertEqual(len(schema), 15)
+        for key, meta in schema.items():
+            self.assertEqual(meta["default"], settings[key], key)
+        self.assertEqual(settings["max_tool_result_chars"], 600)
+        self.assertEqual(schema["max_tool_result_chars"]["default"], 600)
+        self.assertEqual((schema["max_tool_result_chars"]["min"],
+                          schema["max_tool_result_chars"]["max"]), (100, 4000))
+        self.assertEqual(schema["keep_days"]["default"], 3)
+        self.assertEqual(schema["min_keep_turns"]["default"], 40)
+        self.assertIs(schema["enable_think_trim"]["default"], True)
+        self.assertIs(schema["enable_tool_trim"]["default"], True)
+        self.assertIs(schema["trim_only_on_day_change"]["default"], True)
+        self.assertEqual(plugin_mod.PLUGIN_VERSION, "0.3.3")
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn("version: 0.3.3", (root / "metadata.yaml").read_text(encoding="utf-8"))
+        self.assertIn("v0.3.3", (root / "CHANGELOG.md").read_text(encoding="utf-8"))
+
+    def test_58_staged_history_after_hook_matches_trimmed_contexts_and_is_stable(self) -> None:
+        with _temp_dir() as tmp:
+            now = plugin_mod.resolve_now()
+            old_dt = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+            today_dt = now.strftime("%Y-%m-%d %H:%M:%S")
+            config = {
+                "enable_trim_archive": True, "archive_dir": tmp,
+                "enable_day_trim": False, "enable_image_trim": False,
+                "enable_think_trim": True, "enable_tool_trim": True,
+                "trim_only_on_day_change": True, "max_tool_result_chars": 600,
+            }
+            plugin = plugin_mod.EbbinghausCachePlugin(context=None, config=config)
+            ctx = [
+                _user_msg("old", old_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+                {"role": "tool", "tool_call_id": "c1",
+                 "content": _phone_receipt(with_tail=False)},
+                _asst_msg("old-reply"),
+                _user_msg("today", today_dt),
+                {"role": "assistant", "content": [{"type": "think", "think": "today-think"}]},
+            ]
+            req = SimpleNamespace(contexts=ctx, conversation=SimpleNamespace(cid="cid-stage"))
+            event = SimpleNamespace(unified_msg_origin="private:stage")
+            asyncio.run(plugin.on_llm_request(event, req))
+            # 模拟 AstrBot 4.30.5 context.rebased：插件对 req.contexts 的修改被 stage 持久化
+            staged = copy.deepcopy(req.contexts)
+            self.assertEqual(staged[0]["content"][0]["text"], "old")
+            self.assertEqual(staged[1]["content"][0]["think"], "")
+            self.assertIn("_trimmed_by", staged[2]["content"])
+            self.assertEqual(staged[2]["content"], ctx[2]["content"])
+            self.assertEqual(staged[5]["content"][0]["think"], "today-think")
+            # 同一逻辑日第二次请求（使用持久化后的历史）：guard 命中，不再改写
+            snapshot = copy.deepcopy(staged)
+            asyncio.run(plugin.on_llm_request(
+                event, SimpleNamespace(contexts=staged,
+                                       conversation=SimpleNamespace(cid="cid-stage"))))
+            self.assertEqual(staged, snapshot)
+            # 重启（新实例）后的第一轮：已持久化的裁剪是幂等的，无新增改写
+            plugin2 = plugin_mod.EbbinghausCachePlugin(context=None, config=config)
+            asyncio.run(plugin2.on_llm_request(
+                event, SimpleNamespace(contexts=staged,
+                                       conversation=SimpleNamespace(cid="cid-stage"))))
+            self.assertEqual(staged, snapshot)
+            logical_day = plugin_mod.logical_date(now, 4).isoformat()
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / (logical_day + ".jsonl"))
+                .read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual({row["reason"] for row in rows}, {"think_trim", "tool_trim"})
+            self.assertEqual({row["scope"]["conversation_id"] for row in rows}, {"cid-stage"})
+
+    def test_59_guard_signature_tracks_budget_rules_version(self) -> None:
+        now = plugin_mod.resolve_now()
+        old_dt = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        plugin = plugin_mod.EbbinghausCachePlugin(context=None, config={
+            "enable_day_trim": False, "enable_image_trim": False,
+            "enable_think_trim": True, "enable_tool_trim": True,
+            "trim_only_on_day_change": True, "max_tool_result_chars": 600,
+        })
+        ctx = [
+            _user_msg("old", old_dt),
+            {"role": "assistant", "content": [{"type": "think", "think": "old-think"}]},
+            {"role": "tool", "content": "X" * 400},
+        ]
+        req = SimpleNamespace(contexts=ctx, conversation=SimpleNamespace(cid="cid-guard"))
+        event = SimpleNamespace(unified_msg_origin="private:guard")
+        asyncio.run(plugin.on_llm_request(event, req))
+        key = ("private:guard", "cid-guard")
+        self.assertIn(key, plugin._day_scoped_trim_done)
+        guard_day, signature = plugin._day_scoped_trim_done[key]
+        self.assertEqual(guard_day, plugin_mod.logical_date(now, 4))
+        self.assertEqual(
+            signature,
+            (True, True, 600, plugin_mod._TOOL_BUDGET_RULES_VERSION),
+        )
+        # 模拟旧预算规则留下的 guard：规则版本不同 → 同一逻辑日仍允许再裁一次
+        ctx2 = [
+            _user_msg("old", old_dt),
+            {"role": "assistant", "content": [{"type": "think", "think": "late-think"}]},
+        ]
+        plugin._day_scoped_trim_done[key] = (
+            guard_day,
+            (True, True, 600, plugin_mod._TOOL_BUDGET_RULES_VERSION - 1),
+        )
+        asyncio.run(plugin.on_llm_request(
+            event, SimpleNamespace(contexts=ctx2,
+                                   conversation=SimpleNamespace(cid="cid-guard"))))
+        self.assertEqual(ctx2[1]["content"][0]["think"], "")
+        self.assertEqual(
+            plugin._day_scoped_trim_done[key][1][3], plugin_mod._TOOL_BUDGET_RULES_VERSION
+        )
 
 
 if __name__ == "__main__":

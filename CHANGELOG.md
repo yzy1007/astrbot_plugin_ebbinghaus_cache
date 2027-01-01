@@ -1,5 +1,19 @@
 # 更新日志 (Changelog)
 
+## v0.3.3 (2027-01-01)
+- **工具回执语义压缩**：替换旧的「前 300 字预览壳」`_compact_tool_text`。新 `smart_compact_tool_text` 对合法 JSON / 围栏 JSON / 内嵌 JSON 输出合法紧凑 JSON，白名单保留 `state/status/effect/ok/success/code/reason/error/detail/message/status_summary/next_step/action/result/summary/prompt_text/text/audio_state/audio_transcript/path/package/step/done/finished` 等关键字段，剔除 `elements/nodes/ui_tree/tree/raw/_images/payload` 等大噪声（`prompt_text` 行级优先保留“可点”节点），附 `_trimmed_by` / `_orig_chars`；非 JSON 保留关键行 + 头 180 / 尾 120 字符，且不切在 Unicode 转义序列中间；输出严格不超过字符预算、幂等
+- **按工具分档预算**：`phone_step`（或 `phone.step`）800 字符，`image_edit` / `image_generate` 400 字符，`watch_video` / `bili` 等长文本 800 字符，其余工具使用 `max_tool_result_chars`（默认值 300 → **600**，范围 100~4000）；在 `trim_old_tool_results` 中通过 `tool_call_id` 反查前面最近 assistant 的 `tool_calls` 取工具名，工具名也可来自 tool 消息自带的 `name`
+- **多模态工具回执**：`content` 为 str 或 list 时只压 `type=="text"` 的 part，图片等其它 part 原样保留；支持对象形态 tool 消息
+- **轮起点谓词拆分（修复恒 True bug）**：新增 `_is_real_user_turn_start`（role=user、非 `_no_save`、非 `_turn_continuation`、文本不以 `[Image from tool ` / `Stop output.` / `[SYSTEM NOTICE` 开头、且带可解析 `Current datetime`），用于跨日切点、`trim_contexts_by_ebbinghaus_days` 切分与 `min_keep_turns` 轮计数；`is_clean_user_turn_start` 保留为 `previous_days_contexts` 的保守日边界（无时间普通用户仍算边界，不猜测日期）
+- **`previous_days_contexts` 边界修正**：从最后一个旧逻辑日真实用户轮之后，找第一条保守用户轮起点作为边界；昨日尾部的 `_turn_continuation` 续写、`Stop output.` / `[SYSTEM NOTICE` 与 tool 回执全部纳入，今天一次压干净；边界若落在 `role=="tool"` 上则顺延到该 tool 组结束
+- **`min_keep_turns` 按真实用户轮保底**：不再用「消息条数 ×2」估算；切点只落在真实用户轮起点上；若切点前一条是 `role=="tool"`（异常工具组中间）则放弃本次裁剪，保证零孤儿 tool 消息
+- **所有 trim 统一跳过 `_no_save`**：`trim_old_thinking`、`trim_old_tool_results`、`trim_base64_images` 跳过 `_no_save` 消息（dict/对象）以及 content 中 `_no_save` 为 True 的 part，与 `TrimArchive` 保护区一致
+- **`enable_think_trim` 与 `trim_only_on_day_change` 解耦**：`on_agent_done` 只检查 `enable_think_trim`，关闭跨日清理时仍清最终回复的未加密思考（归档 reason 仍为 `final_think`，归档失败 fail-closed）；保持 `think: ""` blank 模式与加密签名跳过；末尾不是最终 assistant 时不会误清更早的已发送 assistant
+- **缺时间限频告警**：历史里存在用户消息却解析不到 `Current datetime`（或 `previous_days_contexts` 返回 None）时，每会话每逻辑日最多打印一次 WARN 提示检查 `datetime_system_prompt`；不裁剪、不置 guard（fail-safe），`_no_save` 预设-only 历史与关闭全部裁剪时不告警
+- **跨日 guard 签名**加入预算规则版本常量 `_TOOL_BUDGET_RULES_VERSION`，预算规则升级后同一逻辑日也能重新裁剪
+- `_conf_schema.json`：`max_tool_result_chars` 默认 600，补充各 int 项的 min/max 与语义压缩/think 保护/最终思考解耦文案；`metadata.yaml` 版本 0.3.3 与描述同步；`README.md` 更新语义压缩、think 保护、3 天保留与归档说明
+- 测试：由 38 个扩充到 58 个；更新 test_15（语义字段 `_orig_chars`/`effect` 断言）、test_19（翻转解耦断言：`trim_only_on_day_change=false` 时 `on_agent_done` 仍清最终 think）、test_37（默认 600）；新增 test_40~59 覆盖语义压缩/分档预算/`_no_save`/真实轮起点与边界/`min_keep_turns`/缺时间告警/解耦与归档失败/部分归档失败/schema 一致/持久化模拟/guard 版本
+
 ## v0.3.2 (2026-12-22)
 - 修复按天裁剪误删人格预设对话（`begin_dialogs`）的问题：AstrBot 4.30.5 注入在上下文开头的 `_no_save` 预设消息（如通过 `personas.begin_dialogs` 注入的多条人格预设对话）原先会被当成旧历史删除、下一轮又被重新注入，导致连续两轮前缀变化；现在开头连续的 `role=="system"` 或 `_no_save is True` 消息统一进入保护区，`first_non_system` 与保底轮数回退都不会切进保护区
 - 新增可选的**裁剪前归档**（`enable_trim_archive`，默认关闭）：在按天删除、图片降级、思考清空、工具回执精简之前，先把原始消息追加写入本地 JSONL（只增不减）；被归档消息中的 base64 图片可按 `archive_images` 解码保存到 `images/` 并把归档内 URL 替换为相对路径；`archive_keep_days` 默认 0 永久保留；同一逻辑日同一消息 sha256 去重
